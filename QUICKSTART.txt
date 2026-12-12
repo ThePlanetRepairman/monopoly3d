@@ -1,0 +1,27 @@
+MONOPOLY 3D - QUICK START
+=========================
+
+LOCAL GAME (vs AI):
+  ./monopoly3d
+
+ONLINE SERVER (for multiplayer):
+  ./monopoly3d-server --bind 0.0.0.0:7777
+  
+  Then connect from clients using the server IP and port 7777.
+
+TESTING:
+  cargo test --release
+  
+  All tests pass in 2-6 seconds per game (5 different seeds).
+
+NOTES:
+  - The game loads assets/ from the current directory at runtime.
+  - Server is authoritative (anti-cheat); clients only send intentions.
+  - Sudden death rule: after 500 turns, wealthiest player wins.
+  
+FULL DETAILS:
+  See README.md
+
+BUILD FROM SOURCE:
+  cargo build --release
+  Binary will be in target/release/
