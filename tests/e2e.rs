@@ -14,6 +14,14 @@ fn text(m: &C2S) -> WsMsg {
     WsMsg::Text(serde_json::to_string(m).unwrap().into())
 }
 
+/// Kills the test server even when the test panics - no orphans.
+struct ServerGuard(std::process::Child);
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+    }
+}
+
 async fn read_s2c<S>(stream: &mut S) -> Option<S2C>
 where
     S: StreamExt<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -33,14 +41,16 @@ where
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_game_over_websocket() {
-    let port = 28907;
-    let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_monopoly3d-server"))
+    // pid-derived port: a server orphaned by an earlier failed run can
+    // never squat on the port of a later run
+    let port = 20000 + (std::process::id() % 20000);
+    let _server = ServerGuard(std::process::Command::new(env!("CARGO_BIN_EXE_monopoly3d-server"))
         .args(["--bind", &format!("127.0.0.1:{}", port)])
         .env("MONOPOLY_SEED", std::env::var("MONOPOLY_SEED").unwrap_or_else(|_| "42".into()))
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create("/tmp/srv_e2e.log").unwrap())
         .spawn()
-        .unwrap();
+        .unwrap());
 
     let url = format!("ws://127.0.0.1:{}", port);
     // wait for the server to come up
@@ -53,19 +63,56 @@ async fn full_game_over_websocket() {
 
     // --- host ---
     let (mut a, _) = connect_async(&url).await.unwrap();
-    a.send(text(&C2S::Host { name: "GUEST".into() })).await.unwrap();
+    a.send(text(&C2S::Host { name: "Host-1".into(), game: "Test Arena".into() })).await.unwrap();
     let room = match read_s2c(&mut a).await {
         Some(S2C::Welcome { room, .. }) => room,
         other => panic!("expected welcome, got {}", serde_json::to_string(&other).unwrap()),
     };
+    assert_eq!(room, "Test Arena");
 
-    // --- joiner ---
+    // --- joiner (joins by name, case-insensitive) ---
     let (mut b, _) = connect_async(&url).await.unwrap();
-    b.send(text(&C2S::Join { room: room.clone(), name: "Kees".into(), token: None }))
+    b.send(text(&C2S::Join { room: "test arena".into(), name: "Guest".into(), token: None }))
         .await.unwrap();
     match read_s2c(&mut b).await {
         Some(S2C::Welcome { seat: 1, .. }) => {}
         other => panic!("joiner welcome failed: {}", serde_json::to_string(&other).unwrap()),
+    }
+
+    // --- game list: a third connection sees the hosted game ---
+    // the joiner is ready, but the HOST has not pressed START yet: the game
+    // must NOT begin on its own any more
+    let (mut l, _) = connect_async(&url).await.unwrap();
+    l.send(text(&C2S::List)).await.unwrap();
+    match read_s2c(&mut l).await {
+        Some(S2C::Rooms { games }) => {
+            let g = games.iter().find(|g| g.name == "Test Arena")
+                .expect("hosted game missing from list");
+            assert_eq!(g.players, 2);
+            assert_eq!(g.host.as_deref(), Some("Host-1"));
+            assert!(!g.started, "game started before the host pressed START");
+        }
+        other => panic!("expected Rooms, got {}", serde_json::to_string(&other).unwrap()),
+    }
+
+    // --- host presses START: both seats are live + ready -> the game runs ---
+    a.send(text(&C2S::Start)).await.unwrap();
+    let mut auto = false;
+    for _ in 0..6 {
+        match read_s2c(&mut b).await {
+            Some(S2C::State { .. }) => { auto = true; break; }
+            Some(S2C::Lobby { started, .. }) => assert!(!started, "lobby says started before state"),
+            _ => {}
+        }
+    }
+    assert!(auto, "joiner never received the started game state");
+
+    // --- duplicate game name is rejected ---
+    let (mut d, _) = connect_async(&url).await.unwrap();
+    d.send(text(&C2S::Host { name: "Someone".into(), game: "TEST ARENA".into() })).await.unwrap();
+    match read_s2c(&mut d).await {
+        Some(S2C::Err { m }) => assert!(m.contains("already exists"), "wrong err: {}", m),
+        other => panic!("expected Err, got {}", serde_json::to_string(&other).unwrap()),
     }
 
     // --- cheat attempt 1: unseated connection tries to act ---
@@ -76,8 +123,6 @@ async fn full_game_over_websocket() {
         other => panic!("expected Err, got {}", serde_json::to_string(&other).unwrap()),
     }
 
-    // --- start ---
-    a.send(text(&C2S::Start)).await.unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
     let mut over = false;
     let mut steps = 0u32;
@@ -91,7 +136,7 @@ async fn full_game_over_websocket() {
         tokio::select! {
             m = read_s2c(&mut a) => {
                 match m {
-                    None => panic!("client A disconnected"),
+                    None => panic!("client A disconnected (steps={}, last={:?})\n--- log tail ---\n{}", steps, last_dbg, last_tail.join("\n")),
                     Some(S2C::State { game }) => {
                         last_dbg = Some((game.turn_no, format!("{:?}", game.phase), game.current, 0));
                         let n = game.log.len(); last_tail = game.log[n.saturating_sub(12)..].to_vec();
@@ -106,6 +151,8 @@ async fn full_game_over_websocket() {
                                     C2S::Act { a: "build".into(), space: Some(s) }
                                 } else if pl.in_jail && (pl.cash >= 50 || pl.jail_cards > 0) {
                                     C2S::Act { a: "jail".into(), space: None }
+                                } else if game.awaiting_end {
+                                    C2S::Act { a: "end".into(), space: None }
                                 } else {
                                     C2S::Act { a: "roll".into(), space: None }
                                 };
@@ -125,7 +172,7 @@ async fn full_game_over_websocket() {
             }
             m = read_s2c(&mut b) => {
                 match m {
-                    None => panic!("client B disconnected"),
+                    None => panic!("client B disconnected (steps={}, last={:?})\n--- log tail ---\n{}", steps, last_dbg, last_tail.join("\n")),
                     Some(S2C::State { game }) => {
                         last_dbg = Some((game.turn_no, format!("{:?}", game.phase), game.current, 0));
                         let n = game.log.len(); last_tail = game.log[n.saturating_sub(12)..].to_vec();
@@ -139,6 +186,8 @@ async fn full_game_over_websocket() {
                                     C2S::Act { a: "build".into(), space: Some(s) }
                                 } else if pl.in_jail && (pl.cash >= 50 || pl.jail_cards > 0) {
                                     C2S::Act { a: "jail".into(), space: None }
+                                } else if game.awaiting_end {
+                                    C2S::Act { a: "end".into(), space: None }
                                 } else {
                                     C2S::Act { a: "roll".into(), space: None }
                                 };
@@ -160,6 +209,327 @@ async fn full_game_over_websocket() {
         }
     }
 
-    server.kill().unwrap();
     assert!(over, "game did not finish within step/time budget (steps={}, last={:?})\n--- log tail ---\n{}", steps, last_dbg, last_tail.join("\n"));
+}
+
+/// True when a game State arrives on this stream within the budget.
+/// Lobby/Welcome traffic in between is ignored.
+async fn state_within<S>(stream: &mut S, ms: u64) -> bool
+where
+    S: StreamExt<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        match tokio::time::timeout(left, read_s2c(stream)).await {
+            Ok(Some(S2C::State { .. })) => return true,
+            Ok(Some(_)) | Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// The host's START must wait for every configured seat to be held by a
+/// live, ready player - and START NOW must still work as the opt-in
+/// "play against the computer" button.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_gate_blocks_start_and_start_now_bypasses_it() {
+    // a distinct port per test so parallel runs never collide
+    let port = 20000 + ((std::process::id() + 7777) % 20000);
+    let _server = ServerGuard(std::process::Command::new(env!("CARGO_BIN_EXE_monopoly3d-server"))
+        .args(["--bind", &format!("127.0.0.1:{}", port)])
+        .env("MONOPOLY_SEED", "7")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create("/tmp/srv_e2e2.log").unwrap())
+        .spawn()
+        .unwrap());
+
+    let url = format!("ws://127.0.0.1:{}", port);
+    let (_, _) = loop {
+        match connect_async(&url).await {
+            Ok(x) => break x,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+
+    // host configures a 3-player game
+    let (mut a, _) = connect_async(&url).await.unwrap();
+    a.send(text(&C2S::Host { name: "Host".into(), game: "Gate Room".into() })).await.unwrap();
+    match read_s2c(&mut a).await {
+        Some(S2C::Welcome { .. }) => {}
+        other => panic!("expected welcome, got {}", serde_json::to_string(&other).unwrap()),
+    }
+    a.send(text(&C2S::Players { n: 3 })).await.unwrap();
+
+    // one joiner lands (auto-ready); seat 2 stays empty
+    let (mut b, _) = connect_async(&url).await.unwrap();
+    b.send(text(&C2S::Join { room: "gate room".into(), name: "Guest".into(), token: None })).await.unwrap();
+    match read_s2c(&mut b).await {
+        Some(S2C::Welcome { seat: 1, .. }) => {}
+        other => panic!("joiner welcome failed: {}", serde_json::to_string(&other).unwrap()),
+    }
+
+    // the host must NOT adopt the joiner's welcome (welcome is unicast):
+    // the old broadcast bug re-seated the host and froze both clients
+    match tokio::time::timeout(Duration::from_millis(300), read_s2c(&mut a)).await {
+        Ok(Some(S2C::Welcome { seat, .. })) => panic!("host got a second welcome (seat {})", seat),
+        _ => {} // lobby broadcast or silence: fine
+    }
+
+    // host presses START: only 2 of 3 seats are taken -> must NOT start
+    a.send(text(&C2S::Start)).await.unwrap();
+    assert!(!state_within(&mut a, 600).await,
+        "game started although a seat was still empty");
+
+    // joiner stands down, so the pending start intent can never fire while
+    // the last seat is still missing
+    b.send(text(&C2S::Ready { ok: false })).await.unwrap();
+
+    // third player joins: lobby is now full, but the joiner in seat 1 is
+    // NOT READY -> still must not start
+    let (mut c, _) = connect_async(&url).await.unwrap();
+    c.send(text(&C2S::Join { room: "gate room".into(), name: "Third".into(), token: None })).await.unwrap();
+    match read_s2c(&mut c).await {
+        Some(S2C::Welcome { seat: 2, .. }) => {}
+        other => panic!("third welcome failed: {}", serde_json::to_string(&other).unwrap()),
+    }
+    assert!(!state_within(&mut a, 600).await,
+        "game started although a player was NOT READY");
+
+    // the joiner becomes ready again: every seat is live + ready and the
+    // host has a pending START -> the game starts on its own
+    b.send(text(&C2S::Ready { ok: true })).await.unwrap();
+    assert!(state_within(&mut a, 1500).await,
+        "game did not start although all players were ready");
+
+    // the started game uses the REAL seat names, not PLAYER 1/2/3
+    let mut started_game = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while started_game.is_none() && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), read_s2c(&mut c)).await {
+            Ok(Some(S2C::State { game })) => started_game = Some(game),
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    let sg = started_game.expect("seat 2 never received the game state");
+    assert_eq!(sg.players[0].name, "Host", "host seat must keep its network-menu name");
+    assert_eq!(sg.players[1].name, "Guest", "joiner seat must keep its network-menu name");
+    assert_eq!(sg.players[2].name, "Third", "third seat must keep its network-menu name");
+
+    // shoutbox: a seated player's chat carries the AUTHORITATIVE seat name,
+    // even if the client tries to send another one (no spoofing)
+    b.send(text(&C2S::Say { name: Some("SPOOF".into()), msg: "hello room".into() })).await.unwrap();
+    let mut chat = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while chat.is_none() && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), read_s2c(&mut a)).await {
+            Ok(Some(S2C::Chat { name, msg })) => chat = Some((name, msg)),
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    let (cname, cmsg) = chat.expect("host never received the shoutbox message");
+    assert_eq!(cname, "Guest", "chat must use the sender's seat name, not the sent name");
+    assert_eq!(cmsg, "hello room");
+
+    // START NOW: a fresh, half-empty room starts immediately against AI
+    let (mut h2, _) = connect_async(&url).await.unwrap();
+    h2.send(text(&C2S::Host { name: "Solo".into(), game: "AI Room".into() })).await.unwrap();
+    match read_s2c(&mut h2).await {
+        Some(S2C::Welcome { .. }) => {}
+        other => panic!("expected welcome, got {}", serde_json::to_string(&other).unwrap()),
+    }
+    h2.send(text(&C2S::StartNow)).await.unwrap();
+    let mut started = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !started && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), read_s2c(&mut h2)).await {
+            Ok(Some(S2C::State { game })) => {
+                assert_eq!(game.players.len(), 2, "expected 2 players (1 human + AI)");
+                started = true;
+            }
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    assert!(started, "START NOW did not start the game");
+
+    // browsing shoutbox: nameless chat is refused (no name, no chat),
+    // named chat is relayed to every other browser
+    let (mut e, _) = connect_async(&url).await.unwrap();
+    let (mut d, _) = connect_async(&url).await.unwrap();
+    d.send(text(&C2S::Say { name: None, msg: "anonymous".into() })).await.unwrap();
+    match tokio::time::timeout(Duration::from_millis(800), read_s2c(&mut d)).await {
+        Ok(Some(S2C::Err { m })) => assert!(m.to_lowercase().contains("name"),
+            "unexpected error for nameless chat: {}", m),
+        other => panic!("nameless chat must be refused, got {:?}",
+            other.map(|x| serde_json::to_string(&x).unwrap())),
+    }
+    d.send(text(&C2S::Say { name: Some("Dana".into()), msg: "hey everyone".into() })).await.unwrap();
+    let mut d_got = None;
+    let mut e_got = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while (d_got.is_none() || e_got.is_none()) && tokio::time::Instant::now() < deadline {
+        if d_got.is_none() {
+            if let Ok(Some(S2C::Chat { name, msg })) = tokio::time::timeout(Duration::from_millis(300), read_s2c(&mut d)).await {
+                d_got = Some((name, msg));
+            }
+        }
+        if e_got.is_none() {
+            if let Ok(Some(S2C::Chat { name, msg })) = tokio::time::timeout(Duration::from_millis(300), read_s2c(&mut e)).await {
+                e_got = Some((name, msg));
+            }
+        }
+    }
+    assert_eq!(d_got, Some(("Dana".to_string(), "hey everyone".to_string())),
+        "sender must receive its own browse chat");
+    assert_eq!(e_got, Some(("Dana".to_string(), "hey everyone".to_string())),
+        "other browsers must receive browse chat");
+}
+
+/// Regression for the reported network-game bugs:
+/// 1. the buy decision belongs to the player whose turn it is - the other
+///    player must be rejected when trying to decide (server-side proof of
+///    the popup gating fix), and
+/// 2. after the first player bought and pressed END TURN, the second
+///    player's roll MUST be accepted by the server.
+#[tokio::test]
+async fn buy_decision_stays_with_owner_and_end_turn_passes_the_turn() {
+    let port = 21000 + ((std::process::id() * 7 + 31337) % 9000);
+    let _server = ServerGuard(std::process::Command::new(env!("CARGO_BIN_EXE_monopoly3d-server"))
+        .args(["--bind", &format!("127.0.0.1:{}", port)])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create("/tmp/srv_e2e3.log").unwrap())
+        .spawn()
+        .unwrap());
+
+    let url = format!("ws://127.0.0.1:{}", port);
+    let (_, _) = loop {
+        match connect_async(&url).await {
+            Ok(x) => break x,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+
+    let (mut a, _) = connect_async(&url).await.unwrap();
+    a.send(text(&C2S::Host { name: "Host".into(), game: "Turn Room".into() })).await.unwrap();
+    match read_s2c(&mut a).await {
+        Some(S2C::Welcome { .. }) => {}
+        other => panic!("host welcome failed: {}", serde_json::to_string(&other).unwrap()),
+    }
+    let (mut b, _) = connect_async(&url).await.unwrap();
+    b.send(text(&C2S::Join { room: "turn room".into(), name: "Guest".into(), token: None })).await.unwrap();
+    match read_s2c(&mut b).await {
+        Some(S2C::Welcome { seat: 1, .. }) => {}
+        other => panic!("joiner welcome failed: {}", serde_json::to_string(&other).unwrap()),
+    }
+    // two players, joiner auto-ready; the host presses START -> game begins
+    a.send(text(&C2S::Start)).await.unwrap();
+    // wait on the JOINER stream: consuming the host's initial State here
+    // would steal the very state its driver must act on (the game then
+    // waits forever for a roll that never comes). B ignores this state
+    // anyway - it is the host's turn.
+    assert!(state_within(&mut b, 2500).await, "game did not start");
+
+    let mut saw_buy = false;
+    let mut joiner_rejected = false;
+    let mut p1_roll_accepted = false;
+    let mut p1_floor = u64::MAX;
+    let mut host_seq = 0u64;
+    let mut b_seq = 0u64;
+    let mut last_a: Option<String> = None;
+    let mut last_b: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+
+    // each stream drives its OWN seat only - no cross-stream races
+    while !(saw_buy && joiner_rejected && p1_roll_accepted)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::select! {
+            m = read_s2c(&mut a) => {
+                let game = match m {
+                    Some(S2C::State { game }) => game,
+                    Some(_) => continue,
+                    None => panic!("host disconnected"),
+                };
+                if game.seq == host_seq { continue; }
+                host_seq = game.seq;
+                last_a = Some(format!("seq={} turn={} cur={} phase={:?} await={} p0(${},pos{},alive={},jail={}) p1(${},pos{},alive={},jail={})",
+                    game.seq, game.turn_no, game.current, game.phase, game.awaiting_end,
+                    game.players[0].cash, game.players[0].pos, game.players[0].alive, game.players[0].in_jail,
+                    game.players[1].cash, game.players[1].pos, game.players[1].alive, game.players[1].in_jail));
+                match game.phase {
+                    Phase::GameOver => panic!("game ended unexpectedly"),
+                    Phase::Buy if game.current == 0 => {
+                        saw_buy = true;
+                        // the joiner tries to decide for the host: must be refused
+                        b.send(text(&C2S::Act { a: "buy".into(), space: None })).await.unwrap();
+                        a.send(text(&C2S::Act { a: "buy".into(), space: None })).await.unwrap();
+                    }
+                    Phase::Roll if game.current == 0 => {
+                        if game.awaiting_end {
+                            a.send(text(&C2S::Act { a: "end".into(), space: None })).await.unwrap();
+                        } else if game.players[0].in_jail && game.has_jail_options() {
+                            a.send(text(&C2S::Act { a: "jail".into(), space: None })).await.unwrap();
+                        } else {
+                            a.send(text(&C2S::Act { a: "roll".into(), space: None })).await.unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            m = read_s2c(&mut b) => {
+                match m {
+                    Some(S2C::Err { .. }) if saw_buy && !joiner_rejected => {
+                        // expected: the joiner cannot buy on the host's turn
+                        joiner_rejected = true;
+                    }
+                    Some(S2C::State { game }) => {
+                        if game.seq == b_seq { continue; }
+                        b_seq = game.seq;
+                        last_b = Some(format!("seq={} turn={} cur={} phase={:?} await={} p0(${},pos{},alive={},jail={}) p1(${},pos{},alive={},jail={})",
+                            game.seq, game.turn_no, game.current, game.phase, game.awaiting_end,
+                            game.players[0].cash, game.players[0].pos, game.players[0].alive, game.players[0].in_jail,
+                            game.players[1].cash, game.players[1].pos, game.players[1].alive, game.players[1].in_jail));
+                        // the joiner's first accepted roll: any state newer
+                        // than the one that started the roll proves acceptance
+                        if p1_floor != u64::MAX && game.seq > p1_floor {
+                            p1_roll_accepted = true;
+                        }
+                        match game.phase {
+                            Phase::GameOver => panic!("game ended unexpectedly"),
+                            Phase::Buy if game.current == 1 => {
+                                b.send(text(&C2S::Act { a: "buy".into(), space: None })).await.unwrap();
+                            }
+                            Phase::Roll if game.current == 1 => {
+                                if !game.awaiting_end && !game.players[1].in_jail {
+                                    // starting my roll: remember the seq floor
+                                    p1_floor = game.seq;
+                                }
+                                if game.awaiting_end {
+                                    b.send(text(&C2S::Act { a: "end".into(), space: None })).await.unwrap();
+                                } else if game.players[1].in_jail && game.has_jail_options() {
+                                    b.send(text(&C2S::Act { a: "jail".into(), space: None })).await.unwrap();
+                                } else {
+                                    b.send(text(&C2S::Act { a: "roll".into(), space: None })).await.unwrap();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(S2C::Err { m }) => panic!("unexpected server error: {}", m),
+                    Some(_) => {} // lobby broadcasts etc.
+                    None => panic!("joiner disconnected"),
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+    assert!(saw_buy, "host never landed on a buyable property in 30s (last_a={:?} last_b={:?})", last_a, last_b);
+    assert!(joiner_rejected, "joiner was allowed to buy on the host's turn (last_a={:?} last_b={:?})", last_a, last_b);
+    assert!(p1_roll_accepted, "joiner's roll was not accepted (the old freeze bug) (last_a={:?} last_b={:?})", last_a, last_b);
 }

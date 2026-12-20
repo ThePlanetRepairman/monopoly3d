@@ -223,6 +223,13 @@ pub struct Game {
     pub chest_idx: usize,
     pub chance_idx: usize,
     pub buy_space: Option<usize>,
+    /// Set after the current player's move is fully resolved (and any buy
+    /// decision made): the turn does NOT pass automatically anymore. The
+    /// player may still trade, mortgage or build and ends the turn
+    /// explicitly with END TURN.
+    pub awaiting_end: bool,
+    pub mortgaged: Vec<bool>,  // per space: true if mortgaged
+    pub language: Language,
     #[serde(skip, default = "seed_rng")]
     rng: Rng,
 }
@@ -249,6 +256,10 @@ impl Rng {
 
 impl Game {
     pub fn new(kinds: [Kind; 4], count: usize, seed: u64) -> Game {
+        Game::new_lang(kinds, count, seed, Language::default())
+    }
+
+    pub fn new_lang(kinds: [Kind; 4], count: usize, seed: u64, lang: Language) -> Game {
         let mut players = Vec::new();
         for i in 0..count {
             players.push(Player {
@@ -282,6 +293,9 @@ impl Game {
             chest_idx: 0,
             chance_idx: 0,
             buy_space: None,
+            awaiting_end: false,
+            mortgaged: vec![false; 40],
+            language: lang,
             rng: Rng(seed | 1),
         }
     }
@@ -345,6 +359,128 @@ impl Game {
         true
     }
 
+    pub fn mortgage_property(&mut self, p: usize, space: usize) -> bool {
+        if self.owner[space] != Some(p) { return false; }
+        if self.mortgaged[space] { return false; }
+        if self.houses[space] > 0 { return false; } // Can't mortgage with buildings
+        
+        let mortgage_value = BOARD[space].price / 2;
+        self.players[p].cash += mortgage_value;
+        self.mortgaged[space] = true;
+        self.log(format!("{} MORTGAGES {} FOR ${}", 
+            self.players[p].name, BOARD[space].name, mortgage_value));
+        true
+    }
+
+    pub fn unmortgage_property(&mut self, p: usize, space: usize) -> bool {
+        if self.owner[space] != Some(p) { return false; }
+        if !self.mortgaged[space] { return false; }
+        
+        let unmortgage_cost = (BOARD[space].price / 2) + ((BOARD[space].price / 2) / 10); // 10% interest
+        if self.players[p].cash < unmortgage_cost { return false; }
+        
+        self.players[p].cash -= unmortgage_cost;
+        self.mortgaged[space] = false;
+        self.log(format!("{} UNMORTGAGES {} FOR ${}", 
+            self.players[p].name, BOARD[space].name, unmortgage_cost));
+        true
+    }
+
+    pub fn can_mortgage(&self, p: usize, space: usize) -> bool {
+        self.owner[space] == Some(p) && !self.mortgaged[space] && self.houses[space] == 0
+    }
+
+    pub fn can_unmortgage(&self, p: usize, space: usize) -> bool {
+        self.owner[space] == Some(p) && self.mortgaged[space]
+    }
+
+    // ================= trading =================
+    //
+    // An offer: `from` (the proposer, must be the current player) hands over
+    // `give` properties + `cash_out`, and asks for `get` properties + `cash_in`
+    // from `to`. Mortgaged properties trade as-is (the mortgage travels with
+    // them); properties with buildings cannot be traded (classic rule: sell
+    // buildings first).
+
+    /// Returns Some(reason) when the offer breaks a rule, None when it is legal.
+    pub fn trade_error(&self, from: usize, to: usize, give: &[usize], get: &[usize],
+                       cash_out: u32, cash_in: u32) -> Option<String> {
+        if from == to { return Some("CANNOT TRADE WITH YOURSELF".into()); }
+        if !self.players[from].alive || !self.players[to].alive {
+            return Some("TRADE PARTNER IS BANKRUPT".into());
+        }
+        if self.players[from].cash < cash_out { return Some("NOT ENOUGH CASH TO OFFER".into()); }
+        if self.players[to].cash < cash_in { return Some("PARTNER CANNOT PAY THAT CASH".into()); }
+        for &s in give {
+            if self.owner[s] != Some(from) { return Some(format!("{} IS NOT YOURS", BOARD[s].name)); }
+            if self.houses[s] > 0 { return Some(format!("SELL BUILDINGS ON {} FIRST", BOARD[s].name)); }
+        }
+        for &s in get {
+            if self.owner[s] != Some(to) { return Some(format!("{} IS NOT THEIRS", BOARD[s].name)); }
+            if self.houses[s] > 0 { return Some(format!("PARTNER HAS BUILDINGS ON {}", BOARD[s].name)); }
+        }
+        None
+    }
+
+    /// Execute a legal trade; properties (with mortgage state) and cash change
+    /// hands. Logs the result. Returns false (and logs why) when illegal.
+    pub fn exec_trade(&mut self, from: usize, to: usize, give: &[usize], get: &[usize],
+                      cash_out: u32, cash_in: u32) -> bool {
+        if let Some(err) = self.trade_error(from, to, give, get, cash_out, cash_in) {
+            self.log(format!("TRADE REJECTED: {}", err));
+            return false;
+        }
+        for &s in give { self.owner[s] = Some(to); }
+        for &s in get { self.owner[s] = Some(from); }
+        self.players[from].cash -= cash_out;
+        self.players[from].cash += cash_in;
+        self.players[to].cash += cash_out;
+        self.players[to].cash -= cash_in;
+        let list = |v: &[usize]| -> String {
+            if v.is_empty() { "NONE".to_string() }
+            else { v.iter().map(|&s| BOARD[s].name).collect::<Vec<_>>().join(", ") }
+        };
+        self.log(format!("TRADE OK: {} GIVES [{}] + ${} FOR [{}] + ${}",
+            self.players[from].name, list(give), cash_out, list(get), cash_in));
+        true
+    }
+
+    /// AI decision for an offer where the AI is `to`: it receives `give` +
+    /// `cash_out` and hands over `get` + `cash_in`. Properties count at face
+    /// value (half when mortgaged), +50% when the pick completes the AI's
+    /// colour group, and double against when it would hand the proposer a
+    /// complete group. The AI keeps a $100 cushion. Accepts when the deal is
+    /// at least ~8% in its favour.
+    pub fn ai_trade_accepts(&self, ai: usize, from: usize, give: &[usize], get: &[usize],
+                            cash_out: u32, cash_in: u32) -> bool {
+        let group_val = |s: usize, holder: usize, mut v: i64| -> i64 {
+            if self.mortgaged[s] { v /= 2; }
+            if let Some(gr) = BOARD[s].group {
+                let complete = (0..40).filter(|&m| BOARD[m].group == Some(gr))
+                    .all(|m| m == s || self.owner[m] == Some(holder));
+                if complete { v += v / 2; }
+            }
+            v
+        };
+        let mut incoming = cash_out as i64;
+        for &s in give { incoming += group_val(s, ai, BOARD[s].price as i64); }
+        // outgoing: same valuation, but a pick that would hand the proposer a
+        // complete colour group counts double (never give monopolies cheap)
+        let mut outgoing = cash_in as i64;
+        for &s in get {
+            let mut v = BOARD[s].price as i64;
+            if self.mortgaged[s] { v /= 2; }
+            if let Some(gr) = BOARD[s].group {
+                let feeds = (0..40).filter(|&m| BOARD[m].group == Some(gr))
+                    .all(|m| m == s || self.owner[m] == Some(from));
+                if feeds { v *= 2; }
+            }
+            outgoing += v;
+        }
+        if self.players[ai].cash < cash_in.saturating_add(100) { outgoing += 60; }
+        incoming * 100 >= outgoing * 108
+    }
+
     pub fn ai_build(&mut self) {
         let p = self.current;
         loop {
@@ -367,6 +503,8 @@ impl Game {
     }
 
     pub fn rent_of(&self, space: usize, multiplier: u32) -> u32 {
+        // Mortgaged properties collect no rent
+        if self.mortgaged[space] { return 0; }
         let t = &BOARD[space];
         let owner = match self.owner[space] { Some(o) => o, None => return 0 };
         match t.kind {
@@ -481,6 +619,8 @@ impl Game {
 
     /// Roll for the current player. Handles jail logic.
     pub fn roll(&mut self) {
+        // while END TURN is pending the player must end first - no second roll
+        if self.awaiting_end { return; }
         let p = self.current;
         let in_jail = self.players[p].in_jail;
         let [a, b] = self.roll_dice();
@@ -531,6 +671,15 @@ impl Game {
         // if phase changed to Buy, stop here (waiting for decision)
         if self.phase == Phase::Buy || self.phase == Phase::GameOver { return; }
         let p = self.current;
+        // went bankrupt while resolving the tile (tax, rent, card): the turn
+        // must never wait for a dead player - hand over immediately, which
+        // also triggers the winner check (last man standing wins)
+        if !self.players[p].alive {
+            self.phase = Phase::Roll;
+            self.doubles_count = 0;
+            self.next_player();
+            return;
+        }
         if dbl && !self.players[p].in_jail && self.players[p].alive {
             self.doubles_count += 1;
             if self.doubles_count >= 3 {
@@ -546,12 +695,24 @@ impl Game {
         } else {
             self.doubles_count = 0;
             self.phase = Phase::Roll;
-            self.next_player();
+            // the turn does not pass automatically: the player keeps the
+            // floor to trade / mortgage / build and ends it with END TURN
+            self.awaiting_end = true;
         }
+    }
+
+    /// End the current turn explicitly (only valid while awaiting_end).
+    pub fn end_turn(&mut self) {
+        if self.phase != Phase::Roll || !self.awaiting_end { return; }
+        let name = self.players[self.current].name.clone();
+        self.awaiting_end = false;
+        self.log(format!("{} ENDS THEIR TURN.", name));
+        self.next_player();
     }
 
     pub fn next_player(&mut self) {
         if self.check_winner() { return; }
+        self.awaiting_end = false;
         self.turn_no += 1;
         // sudden death: without trading, a 2-player game where all property
         // is split can circulate rent forever. Classic house rule keeps it
@@ -632,7 +793,8 @@ impl Game {
                         if t.price <= self.players[p].cash {
                             if self.players[p].is_ai() {
                                 if self.ai_wants_buy(p, space) {
-                                    self.do_buy(p);
+                                    // buy directly: roll() will run after_move once
+                                    self.buy_at(p, space);
                                 } else {
                                     self.log(format!("{} DECIDES NOT TO BUY {}", self.players[p].name, t.name));
                                 }
@@ -669,21 +831,24 @@ impl Game {
 
     fn bankrupt_end_to(&mut self, _p: usize, _o: usize) {}
 
+    /// Pure purchase: pay, take ownership, log. No phase/turn side effects.
+    fn buy_at(&mut self, p: usize, space: usize) {
+        let t = BOARD[space];
+        if self.owner[space].is_some() || self.players[p].cash < t.price { return; }
+        self.players[p].cash -= t.price;
+        self.owner[space] = Some(p);
+        self.log(format!("{} BUYS {} FOR ${}", self.players[p].name, t.name, t.price));
+        // check if this completes a group
+        if let Some(g) = t.group {
+            if self.group_complete(p, g) {
+                self.log(format!("{} NOW OWNS THE COMPLETE {} GROUP!", self.players[p].name, g.name()));
+            }
+        }
+    }
+
     pub fn do_buy(&mut self, p: usize) {
         if let Some(space) = self.buy_space.take() {
-            let t = BOARD[space];
-            if self.players[p].cash >= t.price {
-                self.players[p].cash -= t.price;
-                self.owner[space] = Some(p);
-                self.log(format!("{} BUYS {} FOR ${}", self.players[p].name, t.name, t.price));
-                // check if this completes a group
-                if let Some(g) = t.group {
-                    if self.group_complete(p, g) {
-                        self.log(format!("{} NOW OWNS THE COMPLETE {} GROUP!", self.players[p].name, g.name()));
-                    }
-                }
-            }
-            self.buy_space = None;
+            self.buy_at(p, space);
             self.phase = Phase::Roll;
             let dbl = self.dice[0] == self.dice[1];
             self.after_move(dbl);
@@ -823,20 +988,13 @@ impl Game {
             return;
         }
         if self.players[p].is_ai() {
-            if self.ai_wants_buy(p, s) { self.do_buy_card(p, s); }
+            if self.ai_wants_buy(p, s) { self.buy_at(p, s); }
             else { self.log(format!("{} DECIDES NOT TO BUY {}", self.players[p].name, t.name)); }
         } else {
             self.phase = Phase::Buy;
             self.buy_space = Some(s);
             self.log(format!("{} IS FOR SALE: ${}. [B] BUY OR [P] PASS", t.name, t.price));
         }
-    }
-
-    fn do_buy_card(&mut self, p: usize, s: usize) {
-        let t = BOARD[s];
-        self.players[p].cash -= t.price;
-        self.owner[s] = Some(p);
-        self.log(format!("{} BUYS {} FOR ${}", self.players[p].name, t.name, t.price));
     }
 
     pub fn pay_jail_fee(&mut self) {
@@ -874,6 +1032,11 @@ impl Game {
                 }
             }
             Phase::Roll => {
+                if self.awaiting_end {
+                    // move resolved: hand the turn over, the AI is done here
+                    self.end_turn();
+                    return;
+                }
                 let pl = &self.players[p];
                 if pl.in_jail {
                     // pay jail fee if rich or late game; else try doubles
@@ -897,4 +1060,61 @@ impl Game {
             Phase::GameOver => {}
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    English,
+    Dutch,
+    British,
+    German,
+}
+
+impl Language {
+    pub fn cur(&self) -> &'static str {
+        match self {
+            Language::English => "$",
+            Language::Dutch => "EUR ",
+            Language::British => "GBP ",
+            Language::German => "EUR ",
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Language::English => "US",
+            Language::Dutch => "NL",
+            Language::British => "UK",
+            Language::German => "DE",
+        }
+    }
+    pub fn next(&self) -> Language {
+        match self {
+            Language::English => Language::Dutch,
+            Language::Dutch => Language::British,
+            Language::British => Language::German,
+            Language::German => Language::English,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Rules {
+    pub initial_cash: u32,
+    pub auctions: bool,
+    pub go_salary: bool,
+    pub double_go: bool,
+    pub free_parking: bool,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Rules { initial_cash: 1500, auctions: false, go_salary: true, double_go: false, free_parking: false }
+    }
+}
+
+/// Tile data is language-independent (amounts stay the same in every
+/// language; only the board print and currency symbol differ).
+pub fn get_board(_lang: Language) -> &'static [Tile; 40] {
+    &BOARD
 }

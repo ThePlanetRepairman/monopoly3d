@@ -27,7 +27,7 @@
 //!    it is fine as-is.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,14 +40,21 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{accept_async_with_config, WebSocketStream};
 
 use monopoly3d_lib::game::{Game, Kind, Phase};
-use monopoly3d_lib::protocol::{C2S, S2C};
+use monopoly3d_lib::protocol::{sanitize_game, sanitize_name, C2S, GameInfo, S2C};
 
 type Ws = WebSocketStream<TcpStream>;
 type Sink = futures_util::stream::SplitSink<Ws, WsMsg>;
 
 const MAX_MSG: usize = 16 * 1024;
 const RATE_LIMIT: u32 = 30;
-const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+/// Max concurrent connections per client address (anti-DoS).
+const MAX_CONN_PER_IP: usize = 8;
+/// Max simultaneously hosted games.
+const MAX_ROOMS: usize = 256;
+/// A connection that sends nothing for this long is dropped.
+const IDLE_TIMEOUT_SECS: u64 = 120;
+/// Rooms nobody is connected to are removed after this many seconds.
+const ROOM_TTL_SECS: u64 = 300;
 
 // ---------- helpers ----------
 
@@ -72,12 +79,6 @@ fn random_bytes(buf: &mut [u8]) {
     }
 }
 
-fn room_code() -> String {
-    let mut b = [0u8; 4];
-    random_bytes(&mut b);
-    b.iter().map(|&x| CODE_ALPHABET[(x as usize) % CODE_ALPHABET.len()] as char).collect()
-}
-
 fn session_token() -> String {
     let mut b = [0u8; 16];
     random_bytes(&mut b);
@@ -94,17 +95,12 @@ fn seed_u64() -> u64 {
     u64::from_le_bytes(b) | 1 // avoid an all-zero seed
 }
 
-fn sanitize_name(raw: &str) -> String {
-    let mut out: String = raw
-        .chars()
-        .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_')
-        .take(16)
-        .collect();
-    out = out.trim().to_string();
-    if out.is_empty() {
-        out.push_str("PLAYER");
-    }
-    out
+// sanitize_name / sanitize_game live in the shared protocol module so the
+// client sanitises identically before sending; the server still re-validates.
+
+/// Rooms are keyed case-insensitively by game name.
+fn room_key(name: &str) -> String {
+    name.trim().to_lowercase()
 }
 
 fn trim_log(g: &mut Game) {
@@ -121,11 +117,19 @@ struct Seat {
     name: Option<String>,
     token: Option<String>,
     tx: Option<mpsc::UnboundedSender<S2C>>,
+    /// The seated player signalled they are ready to play. Joiners are
+    /// ready on arrival; the host becomes ready by pressing START.
+    ready: bool,
 }
 
 impl Seat {
     fn empty() -> Seat {
-        Seat { name: None, token: None, tx: None }
+        Seat { name: None, token: None, tx: None, ready: false }
+    }
+    /// A seat only counts towards the start when its player is actually
+    /// connected AND has signalled ready.
+    fn ready_live(&self) -> bool {
+        self.name.is_some() && self.tx.is_some() && self.ready
     }
 }
 
@@ -133,6 +137,8 @@ struct Room {
     code: String,
     host_seat: usize,
     seats: Vec<Seat>,
+    /// Total seats in play (2-4); empty ones become AI. Set by the host.
+    max_players: usize,
     game: Option<Game>,
     started: bool,
     ai_next: Option<tokio::time::Instant>,
@@ -140,7 +146,7 @@ struct Room {
 
 impl Room {
     fn new(code: String) -> Room {
-        Room { code, host_seat: 0, seats: vec![Seat::empty(); 4], game: None, started: false, ai_next: None }
+        Room { code, host_seat: 0, seats: vec![Seat::empty(); 4], max_players: 2, game: None, started: false, ai_next: None }
     }
     fn broadcast(&self, msg: &S2C) {
         for s in &self.seats {
@@ -152,19 +158,37 @@ impl Room {
     fn lobby_msg(&self) -> S2C {
         S2C::Lobby {
             seats: self.seats.iter().map(|s| s.name.clone()).collect(),
+            ready: self.seats.iter().map(|s| s.ready).collect(),
             started: self.started,
             host: self.host_seat,
+            max_players: self.max_players,
         }
     }
 }
 
 type Rooms = Arc<Mutex<HashMap<String, Room>>>;
+type ConnCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
+/// Connections that are connected but not seated (browsing the game list).
+/// They form the server-wide shoutbox audience.
+type Browses = Arc<Mutex<Vec<(u64, mpsc::UnboundedSender<S2C>)>>>;
+
+static CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Seats that actually have a live connection. A player whose client went
+/// away keeps the seat name (for reconnects) but must never count as
+/// "present" - that was the early-auto-start bug.
+fn live_humans(room: &Room) -> usize {
+    room.seats.iter().filter(|s| s.name.is_some() && s.tx.is_some()).count()
+}
 
 // ---------- connection handling ----------
 
 struct Conn {
     room: Option<String>,
     seat: Option<usize>,
+    /// Id in the browse-chat audience; dropped once the connection is seated
+    /// so room players never receive server-wide browse chat.
+    bid: u64,
     /// The single outbound queue for this connection. Room/lobby broadcasts
     /// are delivered by pointing the seat's tx at this same sender, so the
     /// pump only ever has to drain one channel - and errors can be sent
@@ -183,12 +207,25 @@ fn spawn_pump(mut sink: Sink, mut rx: mpsc::UnboundedReceiver<S2C>) {
     });
 }
 
-async fn handle_conn(stream: TcpStream, rooms: Rooms, addr: SocketAddr) {
-    // Strict limits: bounded write buffer; inbound message size is
-    // enforced explicitly below (MAX_MSG per text frame).
+async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browses: Browses, addr: SocketAddr) {
+    // per-address connection cap: refuses flood attempts before any parsing
+    {
+        let mut c = counts.lock().await;
+        let n = c.entry(addr.ip()).or_insert(0);
+        if *n >= MAX_CONN_PER_IP {
+            eprintln!("[{}] connection refused: too many connections from this address", addr);
+            return;
+        }
+        *n += 1;
+    }
+
+    // Strict limits: bounded write buffer; inbound frame AND message size
+    // are capped by the config below and re-checked explicitly (MAX_MSG).
     let mut cfg = WebSocketConfig::default();
     cfg.write_buffer_size = 16 * 1024;
     cfg.max_write_buffer_size = 64 * 1024;
+    cfg.max_frame_size = Some(MAX_MSG);
+    cfg.max_message_size = Some(MAX_MSG);
 
     let ws: Ws = match accept_async_with_config(stream, Some(cfg)).await {
         Ok(w) => w,
@@ -200,11 +237,23 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, addr: SocketAddr) {
     let (sink, mut stream) = ws.split();
     let (tx, rx) = mpsc::unbounded_channel::<S2C>();
     spawn_pump(sink, rx);
-    let mut conn = Conn { room: None, seat: None, tx: tx.clone() };
+    // join the browse-chat audience until this connection leaves
+    let my_id = CONN_ID.fetch_add(1, Ordering::Relaxed);
+    browses.lock().await.push((my_id, tx.clone()));
+    let mut conn = Conn { room: None, seat: None, bid: my_id, tx: tx.clone() };
     let mut rate = 0u32;
     let mut window = tokio::time::Instant::now();
 
-    while let Some(msg) = stream.next().await {
+    loop {
+        // idle timeout: dead connections (no ping, no message) are dropped
+        let msg = match tokio::time::timeout(Duration::from_secs(IDLE_TIMEOUT_SECS), stream.next()).await {
+            Ok(Some(m)) => m,
+            Ok(None) => break,
+            Err(_) => {
+                eprintln!("[{}] idle timeout, closing", addr);
+                break;
+            }
+        };
         // rate limit: 30 messages per second per connection
         if window.elapsed().as_secs_f32() >= 1.0 {
             rate = 0;
@@ -220,7 +269,22 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, addr: SocketAddr) {
             Ok(WsMsg::Text(t)) if t.len() <= MAX_MSG => t,
             Ok(other) => { eprintln!("[{}] ignored frame: {:?}", addr, std::mem::discriminant(&other)); break; }
             Ok(WsMsg::Close(_)) => break,
-            Err(e) => { eprintln!("[{}] read error: {}", addr, e); break; }
+            Err(e) => {
+                // A client that vanishes (crash, closing the window, network
+                // drop) is normal - never treat it as a server problem.
+                let s = e.to_string();
+                if s.contains("Connection reset")
+                    || s.contains("closing handshake")
+                    || s.contains("Broken pipe")
+                    || s.contains("Connection aborted")
+                    || s.contains("Connection refused")
+                {
+                    eprintln!("[{}] client went away (normal on abrupt disconnects)", addr);
+                } else {
+                    eprintln!("[{}] read error: {}", addr, e);
+                }
+                break;
+            }
             _ => {
                 eprintln!("[{}] bad frame, closing", addr);
                 break;
@@ -236,7 +300,7 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, addr: SocketAddr) {
         };
 
         let tx2 = tx.clone();
-        handle_message(&mut conn, &tx2, &rooms, c2s, &addr).await;
+        handle_message(&mut conn, &tx2, &rooms, &browses, c2s, &addr).await;
     }
 
     // on disconnect: keep the seat (token) so the player can reconnect,
@@ -245,7 +309,61 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, addr: SocketAddr) {
     if let (Some(code), Some(seat)) = (&conn.room, conn.seat) {
         if let Some(room) = rooms.get_mut(code) {
             room.seats[seat].tx = None;
+            // a disconnected player is never "ready" for the start gate
+            room.seats[seat].ready = false;
         }
+    }
+    drop(rooms);
+    browses.lock().await.retain(|(i, _)| *i != my_id);
+    let mut c = counts.lock().await;
+    if let Some(n) = c.get_mut(&addr.ip()) {
+        *n = n.saturating_sub(1);
+    }
+}
+
+/// Create the game and push the first state + lobby to every seat.
+fn begin_game(room: &mut Room) {
+    let humans = live_humans(room);
+    let count = humans.max(room.max_players).clamp(2, 4);
+    let mut kinds = [Kind::Ai; 4];
+    for i in 0..count {
+        // a seat only becomes a human if its client is actually connected;
+        // dropped players get AI
+        if room.seats[i].name.is_some() && room.seats[i].tx.is_some() {
+            kinds[i] = Kind::Human;
+        }
+    }
+    let mut game = Game::new(kinds, count, seed_u64());
+    // humans play under the name they filled out in the network menu -
+    // never under the generic "PLAYER n" placeholder
+    for i in 0..count {
+        if let Some(nm) = room.seats[i].name.clone() {
+            if kinds[i] == Kind::Human {
+                game.players[i].name = nm;
+            }
+        }
+    }
+    trim_log(&mut game);
+    room.game = Some(game);
+    room.started = true;
+    room.ai_next = Some(tokio::time::Instant::now());
+    room.game.as_mut().unwrap().seq += 1;
+    let state = S2C::State { game: room.game.clone().unwrap() };
+    room.broadcast(&state);
+    room.broadcast(&room.lobby_msg());
+}
+
+/// Start the moment every configured seat is held by a live, ready player.
+/// A ghost seat (dropped client) or a player who pressed NOT READY blocks
+/// the start - the host's START only begins the game when it is truly full.
+fn try_start_if_ready(room: &mut Room) {
+    if room.started {
+        return;
+    }
+    let all_ready = (0..room.max_players).all(|i| room.seats[i].ready_live());
+    if all_ready {
+        eprintln!("starting '{}' - all {} players ready", room.code, room.max_players);
+        begin_game(room);
     }
 }
 
@@ -253,6 +371,7 @@ async fn handle_message(
     conn: &mut Conn,
     tx: &mpsc::UnboundedSender<S2C>,
     rooms: &Rooms,
+    browses: &Browses,
     c2s: C2S,
     addr: &SocketAddr,
 ) {
@@ -261,39 +380,77 @@ async fn handle_message(
     };
 
     match c2s {
-        C2S::Host { name } => {
+        C2S::Host { name, game } => {
             if conn.room.is_some() {
-                send(S2C::Err { m: "already in a room".into() });
+                send(S2C::Err { m: "already in a game".into() });
                 return;
             }
+            let disp = match sanitize_game(&game) {
+                Some(g) => g,
+                None => {
+                    send(S2C::Err { m: "enter a game name first".into() });
+                    return;
+                }
+            };
+            let key = room_key(&disp);
             let mut rooms = rooms.lock().await;
-            let mut code = room_code();
-            while rooms.contains_key(&code) {
-                code = room_code();
+            if rooms.len() >= MAX_ROOMS {
+                send(S2C::Err { m: "server is full, try again later".into() });
+                return;
             }
-            let mut room = Room::new(code.clone());
+            if rooms.contains_key(&key) {
+                send(S2C::Err { m: format!("a game named '{}' already exists", disp) });
+                return;
+            }
+            let mut room = Room::new(disp.clone());
             let token = session_token();
-            room.seats[0] = Seat { name: Some(sanitize_name(&name)), token: Some(token.clone()), tx: Some(tx.clone()) };
-            rooms.insert(code.clone(), room);
-            conn.room = Some(code.clone());
+            room.seats[0] = Seat { name: Some(sanitize_name(&name)), token: Some(token.clone()), tx: Some(tx.clone()), ready: false };
+            rooms.insert(key.clone(), room);
+            conn.room = Some(key.clone());
             conn.seat = Some(0);
-            eprintln!("[{}] hosting room {}", addr, code);
-            let room = rooms.get_mut(&code).unwrap();
-            room.broadcast(&S2C::Welcome { room: code, seat: 0, token, host: true });
+            // seated: leave the browse-chat audience
+            browses.lock().await.retain(|(i, _)| *i != conn.bid);
+            eprintln!("[{}] hosting game '{}'", addr, disp);
+            let room = rooms.get_mut(&key).unwrap();
+            // Welcome goes to the hosting connection ONLY: broadcasting it
+            // would re-seat everyone else in the room (old bug: the host's
+            // own client adopted the joiner's seat and could not play)
+            if let Some(tx) = &room.seats[0].tx {
+                let _ = tx.send(S2C::Welcome { room: disp, seat: 0, token, host: true });
+            }
             room.broadcast(&room.lobby_msg());
+        }
+
+        C2S::List => {
+            let rooms = rooms.lock().await;
+            let games: Vec<GameInfo> = rooms
+                .values()
+                .map(|r| GameInfo {
+                    name: r.code.clone(),
+                    players: live_humans(r),
+                    max_players: r.max_players,
+                    host: r.seats.get(r.host_seat).and_then(|s| s.name.clone()),
+                    started: r.started,
+                })
+                .collect();
+            send(S2C::Rooms { games });
         }
 
         C2S::Join { room, name, token } => {
             if conn.room.is_some() {
-                send(S2C::Err { m: "already in a room".into() });
+                send(S2C::Err { m: "already in a game".into() });
                 return;
             }
-            let code = room.trim().to_uppercase();
+            let key = room_key(&room);
+            if key.is_empty() || key.chars().count() > 32 {
+                send(S2C::Err { m: "no game name given".into() });
+                return;
+            }
             let mut rooms = rooms.lock().await;
-            let room = match rooms.get_mut(&code) {
+            let room = match rooms.get_mut(&key) {
                 Some(r) => r,
                 None => {
-                    send(S2C::Err { m: format!("no room '{}' - check the code", code) });
+                    send(S2C::Err { m: format!("no game '{}' on this server", room.trim()) });
                     return;
                 }
             };
@@ -318,14 +475,64 @@ async fn handle_message(
                 },
             };
             let tok = room.seats[seat].token.clone().unwrap_or_else(session_token);
-            room.seats[seat] = Seat { name: Some(sanitize_name(&name)), token: Some(tok.clone()), tx: Some(tx.clone()) };
-            conn.room = Some(code.clone());
+            let disp = room.code.clone();
+            // joiners are ready the moment they land: they chose this game
+            room.seats[seat] = Seat { name: Some(sanitize_name(&name)), token: Some(tok.clone()), tx: Some(tx.clone()), ready: true };
+            conn.room = Some(key.clone());
             conn.seat = Some(seat);
+            // seated: leave the browse-chat audience
+            browses.lock().await.retain(|(i, _)| *i != conn.bid);
             let host = room.host_seat == seat;
-            eprintln!("[{}] joined room {} seat {}", addr, code, seat);
-            let room = rooms.get_mut(&code).unwrap();
-            room.broadcast(&S2C::Welcome { room: code, seat, token: tok, host });
+            eprintln!("[{}] joined game '{}' seat {}", addr, disp, seat);
+            let room = rooms.get_mut(&key).unwrap();
+            // unicast to the joiner only (see the Host arm above)
+            if let Some(tx) = &room.seats[seat].tx {
+                let _ = tx.send(S2C::Welcome { room: disp, seat, token: tok, host });
+            }
             room.broadcast(&room.lobby_msg());
+            // lobby full and everyone ready (host still has to press START)?
+            try_start_if_ready(room);
+        }
+
+        C2S::Players { n } => {
+            let mut rooms = rooms.lock().await;
+            let (code, seat) = match (&conn.room, conn.seat) {
+                (Some(c), Some(s)) => (c.clone(), s),
+                _ => { send(S2C::Err { m: "join a game first".into() }); return; }
+            };
+            let room = match rooms.get_mut(&code) {
+                Some(r) => r,
+                None => { send(S2C::Err { m: "game gone".into() }); return; }
+            };
+            if room.host_seat != seat {
+                send(S2C::Err { m: "only the host can change the player count".into() });
+                return;
+            }
+            if room.started {
+                return;
+            }
+            room.max_players = n.clamp(2, 4);
+            room.broadcast(&room.lobby_msg());
+            try_start_if_ready(room);
+        }
+
+        C2S::Ready { ok } => {
+            let mut rooms = rooms.lock().await;
+            let (code, seat) = match (&conn.room, conn.seat) {
+                (Some(c), Some(s)) => (c.clone(), s),
+                _ => { send(S2C::Err { m: "join a game first".into() }); return; }
+            };
+            let room = match rooms.get_mut(&code) {
+                Some(r) => r,
+                None => { send(S2C::Err { m: "game gone".into() }); return; }
+            };
+            if room.started {
+                return;
+            }
+            // a player may only toggle their OWN ready state
+            room.seats[seat].ready = ok;
+            room.broadcast(&room.lobby_msg());
+            try_start_if_ready(room);
         }
 
         C2S::Start => {
@@ -345,27 +552,33 @@ async fn handle_message(
             if room.started {
                 return;
             }
-            let humans = room.seats.iter().filter(|s| s.name.is_some()).count();
-            if humans < 2 {
-                send(S2C::Err { m: "need at least 2 players (empty seats become AI)".into() });
+            // pressing START readies the host; the game only begins once
+            // every configured seat is held by a live, ready player
+            room.seats[seat].ready = true;
+            room.broadcast(&room.lobby_msg());
+            try_start_if_ready(room);
+        }
+
+        C2S::StartNow => {
+            let mut rooms = rooms.lock().await;
+            let (code, seat) = match (&conn.room, conn.seat) {
+                (Some(c), Some(s)) => (c.clone(), s),
+                _ => { send(S2C::Err { m: "join a room first".into() }); return; }
+            };
+            let room = match rooms.get_mut(&code) {
+                Some(r) => r,
+                None => { send(S2C::Err { m: "room gone".into() }); return; }
+            };
+            if room.host_seat != seat {
+                send(S2C::Err { m: "only the host can start".into() });
                 return;
             }
-            let count = humans.max(2).min(4);
-            let mut kinds = [Kind::Ai; 4];
-            for i in 0..count {
-                if room.seats[i].name.is_some() {
-                    kinds[i] = Kind::Human;
-                }
+            if room.started {
+                return;
             }
-            let mut game = Game::new(kinds, count, seed_u64());
-            trim_log(&mut game);
-            room.game = Some(game);
-            room.started = true;
-            room.ai_next = Some(tokio::time::Instant::now());
-            room.game.as_mut().unwrap().seq += 1;
-            let state = S2C::State { game: room.game.clone().unwrap() };
-            room.broadcast(&state);
-            room.broadcast(&room.lobby_msg());
+            // opt-in "play against the computer": seats without a ready,
+            // live player are filled with AI right now
+            begin_game(room);
         }
 
         C2S::Restart => {
@@ -385,6 +598,10 @@ async fn handle_message(
             room.game = None;
             room.started = false;
             room.ai_next = None;
+            // everyone has to signal ready again for the next round
+            for s in room.seats.iter_mut() {
+                s.ready = false;
+            }
             room.broadcast(&room.lobby_msg());
         }
 
@@ -402,7 +619,16 @@ async fn handle_message(
             if room.game.is_none() { send(S2C::Err { m: "game not started".into() }); return; }
             {
             let game = room.game.as_mut().unwrap();
-            if game.current != seat || !game.players[seat].alive || game.players[seat].kind != Kind::Human {
+            // A dead player may never act. The single exception is the
+            // pending "end" that closes out a turn they died on: the engine
+            // now hands over by itself, but if a stale state ever leaves a
+            // dead player pending, accepting just that one action guarantees
+            // the game can never deadlock on a corpse.
+            let pl = &game.players[seat];
+            let may_act = game.current == seat
+                && pl.kind == Kind::Human
+                && (pl.alive || (a == "end" && game.phase == Phase::Roll && game.awaiting_end));
+            if !may_act {
                 send(S2C::Err { m: "not your turn".into() });
                 return;
             }
@@ -412,7 +638,18 @@ async fn handle_message(
                         send(S2C::Err { m: "cannot roll now".into() });
                         return;
                     }
+                    if game.awaiting_end {
+                        send(S2C::Err { m: "END YOUR TURN FIRST".into() });
+                        return;
+                    }
                     game.roll();
+                }
+                "end" => {
+                    if game.phase != Phase::Roll || !game.awaiting_end {
+                        send(S2C::Err { m: "nothing to end".into() });
+                        return;
+                    }
+                    game.end_turn();
                 }
                 "jail" => {
                     if game.phase != Phase::Roll || !game.cur().in_jail || !game.has_jail_options() {
@@ -445,6 +682,8 @@ async fn handle_message(
                         return;
                     }
                 }
+                // building is allowed while awaiting END TURN (that is the
+                // whole point of the explicit end-turn pause)
                 _ => {
                     send(S2C::Err { m: "unknown action".into() });
                     return;
@@ -454,6 +693,43 @@ async fn handle_message(
             game.seq += 1;
             let state = game.clone();
             room.broadcast(&S2C::State { game: state });
+            }
+        }
+
+        C2S::Say { name, msg } => {
+            // sanitise: printable ASCII only, trimmed, capped
+            let mut m: String = msg
+                .chars()
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .take(120)
+                .collect();
+            m = m.trim().to_string();
+            if m.is_empty() {
+                return;
+            }
+            let mut rooms = rooms.lock().await;
+            if let (Some(code), Some(seat)) = (&conn.room, conn.seat) {
+                // seated: the seat name is authoritative, client cannot spoof
+                let room = match rooms.get_mut(code) {
+                    Some(r) => r,
+                    None => { send(S2C::Err { m: "game gone".into() }); return; }
+                };
+                let who = match room.seats[seat].name.clone() {
+                    Some(n) => n,
+                    None => { send(S2C::Err { m: "no name, no chat".into() }); return; }
+                };
+                room.broadcast(&S2C::Chat { name: who, msg: m });
+            } else {
+                // browsing: chat goes to everyone else who is browsing too
+                let who = match &name {
+                    Some(n) if !n.trim().is_empty() => sanitize_name(n),
+                    _ => { send(S2C::Err { m: "no name, no chat".into() }); return; }
+                };
+                let msg = S2C::Chat { name: who, msg: m };
+                let browses = browses.lock().await;
+                for (_, btx) in browses.iter() {
+                    let _ = btx.send(msg.clone());
+                }
             }
         }
 
@@ -479,7 +755,13 @@ async fn ai_driver(rooms: Rooms) {
                     room.ai_next = None;
                     continue;
                 }
-                if g.cur().is_ai() {
+                // a seat whose client dropped mid-game (tx gone) is played
+                // by the AI policy until the player reconnects - otherwise
+                // the whole game would freeze waiting for an action that
+                // can never arrive (AFK players dropped by the idle timeout
+                // are handled by the same path)
+                let cur_gone = room.seats.get(g.current).map(|s| s.tx.is_none()).unwrap_or(false);
+                if g.cur().is_ai() || cur_gone {
                     let due = room.ai_next.unwrap_or(now);
                     if now >= due {
                         g.ai_next_action();
@@ -516,21 +798,26 @@ async fn main() {
     println!("  listening on {}", bind);
     println!("  - all game state is server-side; clients only send intentions");
     println!("  - every action validated (turn, phase, rules) - no cheating possible");
-    println!("  - messages capped at 16 KiB, 30 msg/s per connection");
+    println!("  - messages capped at 16 KiB (frame and message), 30 msg/s per connection");
+    println!("  - max {} connections per IP, max {} games, {}s idle timeout", MAX_CONN_PER_IP, MAX_ROOMS, IDLE_TIMEOUT_SECS);
+    println!("  - names and game names sanitised on client AND server (ASCII allow-list)");
     println!("  - no filesystem, no shell, no saved data");
     println!("  firewall hint: open ONLY this port, e.g.  ufw allow 7777/tcp");
 
     let listener = TcpListener::bind(&bind).await.expect("cannot bind - is the port free?");
     let rooms: Rooms = Arc::new(Mutex::new(HashMap::new()));
+    let counts: ConnCounts = Arc::new(Mutex::new(HashMap::new()));
+    let browses: Browses = Arc::new(Mutex::new(Vec::new()));
     tokio::spawn(ai_driver(rooms.clone()));
 
-    // periodic cleanup of empty rooms (no connections for a long time)
+    // periodic cleanup: rooms nobody is connected to are removed, started
+    // or not - that frees stale game names and ghost seats
     let rooms2 = rooms.clone();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(300)).await;
+            tokio::time::sleep(Duration::from_secs(ROOM_TTL_SECS)).await;
             let mut rooms = rooms2.lock().await;
-            rooms.retain(|_, r| !r.started && r.seats.iter().any(|s| s.tx.is_some()));
+            rooms.retain(|_, r| r.seats.iter().any(|s| s.tx.is_some()));
         }
     });
 
@@ -543,8 +830,10 @@ async fn main() {
             }
         };
         let rooms = rooms.clone();
+        let counts = counts.clone();
+        let browses = browses.clone();
         tokio::spawn(async move {
-            handle_conn(stream, rooms, addr).await;
+            handle_conn(stream, rooms, counts, browses, addr).await;
         });
     }
 }

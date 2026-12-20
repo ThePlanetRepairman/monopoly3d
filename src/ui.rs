@@ -1,9 +1,16 @@
-// ui.rs - 2D overlay: panels, text, HUD
+// ui.rs - 2D overlay: panels, text, HUD. All menus share the same glass
+// toolkit (menu_card / gloss_rect / gold brackets) started with the setup menu.
 
 use crate::font;
 use crate::game::{Game, Kind, Phase, PLAYER_COLORS};
+use crate::protocol::GameInfo;
 
-pub fn rgb(r: u8, g: u8, b: u8) -> u32 { ((r as u32) << 16) | ((g as u32) << 8) | b as u32 }
+pub const fn rgb(r: u8, g: u8, b: u8) -> u32 { ((r as u32) << 16) | ((g as u32) << 8) | b as u32 }
+
+pub const GOLD: u32 = rgb(250, 205, 80);
+const CARD_TOP: u32 = rgb(30, 42, 74);
+const CARD_BOT: u32 = rgb(10, 14, 28);
+const CARD_EDGE: u32 = rgb(90, 120, 180);
 
 pub fn fill_rect(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, rw: i64, rh: i64, color: u32) {
     for py in y.max(0)..(y + rh).min(h as i64) {
@@ -13,192 +20,1162 @@ pub fn fill_rect(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, rw: i64, rh
     }
 }
 
+#[allow(dead_code)]
 pub fn panel(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, rw: i64, rh: i64) {
     fill_rect(fb, w, h, x - 2, y - 2, rw + 4, rh + 4, rgb(70, 90, 130));
     fill_rect(fb, w, h, x, y, rw, rh, rgb(13, 18, 32));
 }
 
-/// Checkerboard-dim the whole screen so the 3D scene stays visible underneath.
-fn dim_screen(fb: &mut [u32], w: usize, h: usize, modu: i64, color: u32) {
-    for y in 0..h as i64 {
-        let row = y * w as i64;
-        for x in 0..w as i64 {
-            if (x + y) % modu != 0 {
-                fb[(row + x) as usize] = color;
+// ================= gloss toolkit (modern shiny UI) =================
+
+fn lerp(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 + (b as f32 - a as f32) * t).round() as u8
+}
+
+pub fn mix(c1: u32, c2: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    rgb(
+        lerp((c1 >> 16) as u8, (c2 >> 16) as u8, t),
+        lerp((c1 >> 8) as u8, (c2 >> 8) as u8, t),
+        lerp(c1 as u8, c2 as u8, t),
+    )
+}
+
+/// Rounded rect with vertical gradient, glossy top sheen, rim light and border.
+pub fn gloss_rect(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, rw: i64, rh: i64, r: i64, top: u32, bot: u32, border: u32) {
+    for py in y.max(0)..(y + rh).min(h as i64) {
+        let vy = ((py - y) as f32 / (rh as f32).max(1.0)).min(1.0);
+        let base = mix(top, bot, vy);
+        // glossy sheen: top 45% brightened
+        let sheen = if vy < 0.45 { 0.30 * (1.0 - vy / 0.45) } else { 0.0 };
+        let col = mix(base, rgb(255, 255, 255), sheen);
+        // corner rounding: distance into the rect from the nearest edge
+        let v = (py - y).min(rh - 1 - (py - y));
+        let (lx, rx) = match corner_inset(v, r) {
+            Some(inset) => (x + inset, x + rw - 1 - inset),
+            None => (x, x + rw - 1),
+        };
+        if lx > rx { continue; }
+        let row = (py as usize) * w;
+        for px in lx.max(0) ..= rx.min(w as i64 - 1) {
+            fb[row + px as usize] = col;
+        }
+    }
+    // border (approximate: top/bottom lines + side lines inset by r)
+    if r > 0 {
+        fill_rect(fb, w, h, x + r, y, rw - 2 * r, 1, border);
+        fill_rect(fb, w, h, x + r, y + rh - 1, rw - 2 * r, 1, border);
+        fill_rect(fb, w, h, x, y + r, 1, rh - 2 * r, border);
+        fill_rect(fb, w, h, x + rw - 1, y + r, 1, rh - 2 * r, border);
+    } else {
+        fill_rect(fb, w, h, x, y, rw, 1, border);
+        fill_rect(fb, w, h, x, y + rh - 1, rw, 1, border);
+        fill_rect(fb, w, h, x, y, 1, rh, border);
+        fill_rect(fb, w, h, x + rw - 1, y, 1, rh, border);
+    }
+}
+
+/// horizontal inset for a rounded corner at distance v from the nearest
+/// horizontal edge (used for both top and bottom corners)
+fn corner_inset(v: i64, r: i64) -> Option<i64> {
+    if r <= 0 || v >= r { return None; }
+    let dx = r - v;
+    Some(r - (((r * r - dx * dx) as f32).sqrt().round() as i64))
+}
+
+/// Gold corner brackets - the classic tray look used on every menu card.
+fn brackets(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, rw: i64, rh: i64) {
+    let bl = 20i64;
+    let th = 3i64;
+    fill_rect(fb, w, h, x + 6, y + 6, bl, th, GOLD);
+    fill_rect(fb, w, h, x + 6, y + 6, th, bl, GOLD);
+    fill_rect(fb, w, h, x + rw - 6 - bl, y + 6, bl, th, GOLD);
+    fill_rect(fb, w, h, x + rw - 6 - th, y + 6, th, bl, GOLD);
+    fill_rect(fb, w, h, x + 6, y + rh - 6 - th, bl, th, GOLD);
+    fill_rect(fb, w, h, x + 6, y + rh - 6 - bl, th, bl, GOLD);
+    fill_rect(fb, w, h, x + rw - 6 - bl, y + rh - 6 - th, bl, th, GOLD);
+    fill_rect(fb, w, h, x + rw - 6 - th, y + rh - 6 - bl, th, bl, GOLD);
+}
+
+/// Per-glyph gold gradient title (bright gold top -> deep amber bottom).
+fn title_gradient(fb: &mut [u32], w: usize, h: usize, cx: i64, y: i64, s: &str, sc: u32) {
+    let tw = s.len() as i64 * 6 * sc as i64 - sc as i64;
+    let x0 = cx - tw / 2;
+    let gh = 7 * sc as i64;
+    for (ci, ch_i) in s.chars().enumerate() {
+        let gx = x0 + ci as i64 * 6 * sc as i64;
+        for row in 0..7 {
+            let vy = row as f32 / 6.0;
+            let col = mix(rgb(255, 235, 150), rgb(255, 150, 40), vy);
+            if let Some(bits) = font::glyph(ch_i as u8) {
+                for colb in 0..5 {
+                    if bits[row] & (1 << (4 - colb)) != 0 {
+                        fill_rect(fb, w, h, gx + colb as i64 * sc as i64, y + row as i64 * sc as i64, sc as i64, sc as i64, col);
+                    }
+                }
             }
         }
     }
+    let _ = gh;
 }
 
-pub fn draw_setup(fb: &mut [u32], w: usize, h: usize, count: usize, kinds: &[Kind; 4], sel: usize) {
-    // dither-dim background so the rotating board shows through
-    dim_screen(fb, w, h, 3, rgb(8, 11, 22));
-    // decorative border
-    for i in 0..3 {
-        let c = rgb(200, 60, 60);
-        fill_rect(fb, w, h, 20 + i * 4, 20 + i * 4, (w as i64) - 40 - i * 8, 2, c);
-        fill_rect(fb, w, h, 20 + i * 4, (h as i64) - 22 - i * 4, (w as i64) - 40 - i * 8, 2, c);
-        fill_rect(fb, w, h, 20 + i * 4, 20 + i * 4, 2, (h as i64) - 40 - i * 8, c);
-        fill_rect(fb, w, h, (w as i64) - 22 - i * 4, 20 + i * 4, 2, (h as i64) - 40 - i * 8, c);
+/// The shared menu card: drop shadow, navy glass body, glass edge highlight,
+/// red MONOPOLY accent bar and gold corner brackets. Title drawn centered
+/// under the accent bar with the gold gradient.
+fn menu_card(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, rw: i64, rh: i64, title: &str, sc: u32) {
+    // drop shadow
+    for s in (0..8).rev() {
+        gloss_rect(fb, w, h, x - s, y - s + 4, rw + 2 * s, rh + 2 * s, 20 + s,
+            rgb(0, 0, 0), rgb(0, 0, 0), rgb(0, 0, 0));
     }
+    gloss_rect(fb, w, h, x, y, rw, rh, 18, CARD_TOP, CARD_BOT, CARD_EDGE);
+    fill_rect(fb, w, h, x + 18, y + 1, rw - 36, 1, rgb(150, 180, 230));
+    // red accent bar
+    gloss_rect(fb, w, h, x + 16, y + 9, rw - 32, 4, 2, rgb(230, 60, 55), rgb(150, 20, 25), rgb(0, 0, 0));
+    brackets(fb, w, h, x, y, rw, rh);
+    title_gradient(fb, w, h, x + rw / 2, y + 20, title, sc);
+}
 
-    font::draw_text_center(fb, w, h, (w / 2) as u32, 70, "MONOPOLY 3D", 6, rgb(240, 240, 250));
-    font::draw_text_center(fb, w, h, (w / 2) as u32, 130, "A CLASSIC BOARD GAME AGAINST THE COMPUTER", 2, rgb(140, 160, 200));
-
-    let bx = (w / 2 - 300) as i64;
-    panel(fb, w, h, bx, 190, 600, 90);
-    font::draw_text(fb, w, h, (bx + 30) as u32, 215, "NUMBER OF PLAYERS:", 3, rgb(220, 220, 230));
-    for i in 2..=4 {
-        let x = bx + 380 + (i - 2) * 70;
-        let selc = (i as usize) == count;
-        fill_rect(fb, w, h, x, 205, 54, 54, if selc { rgb(60, 110, 200) } else { rgb(30, 38, 58) });
-        font::draw_text_center(fb, w, h, (x + 27) as u32, 218, &format!("{}", i), 4, rgb(255, 255, 255));
+/// Dim the whole screen smoothly so the 3D scene stays visible underneath.
+fn dim_screen(fb: &mut [u32], w: usize, h: usize, modu: i64, color: u32) {
+    let a = if modu <= 1 { 0.85 } else if modu == 2 { 0.75 } else { 0.35 };
+    for i in 0..w * h {
+        let p = fb[i];
+        let r = lerp((p >> 16) as u8, (color >> 16) as u8, a);
+        let g = lerp((p >> 8) as u8, (color >> 8) as u8, a);
+        let b = lerp(p as u8, color as u8, a);
+        fb[i] = rgb(r, g, b);
     }
+}
 
-    let mut y = 320;
-    for i in 0..4 {
-        if i >= count { break; }
-        let active = i == sel;
-        panel(fb, w, h, bx, y, 600, 70);
-        if active {
-            fill_rect(fb, w, h, bx - 6, y + 20, 6, 30, rgb(240, 200, 60));
+/// Which menu element is under the mouse (or None).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Hit {
+    None,
+    Count(usize), // 2, 3 or 4
+    Row(usize),   // player row index
+    Pill(usize),  // human/AI pill on row index
+    Lang(usize),  // 0..3
+    Start,
+    Net,          // NETWORK button (main menu)
+}
+
+/// Lobby panel button ids (shared by draw + hit test).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum NetPanelAction { Start, StartNow, Ready(bool), Enter, Restart, Close, Disc, Players(usize) }
+
+/// Join-popup button ids.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum NetPopupAction { Join, Later }
+
+/// Which element of the network menu the mouse is over / clicked.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum NetHit { None, Field(usize), Connect, Host, Join, Back, Game(usize) }
+
+/// Shared layout so drawing and mouse picking never disagree.
+pub mod layout {
+    pub const MX0: i64 = 340;
+    pub const MX1: i64 = 940;
+    pub fn chip(i: usize) -> (i64, i64, i64, i64) { (600 + (i - 2) as i64 * 76, 208, 64, 56) }
+    pub fn row(i: usize) -> (i64, i64, i64, i64) { (MX0 + 24, 296 + i as i64 * 78, 552, 68) }
+    pub fn pill(i: usize) -> (i64, i64, i64, i64) { let (x, y, w, h) = row(i); (x + w - 190, y + 10, 176, 48) }
+    // bottom edge of the last player row (rows start at 296, 78px each)
+    pub fn rows_end(count: usize) -> i64 { 296 + count as i64 * 78 }
+    pub fn lang(i: usize, count: usize) -> (i64, i64, i64, i64) { (444 + i as i64 * 100, rows_end(count) + 32, 84, 48) }
+    pub fn start(count: usize) -> (i64, i64, i64, i64) { (470, rows_end(count) + 96, 340, 56) }
+    // NETWORK button: right of the language chips, same row
+    pub fn netbtn(count: usize) -> (i64, i64, i64, i64) { (844, rows_end(count) + 32, 116, 48) }
+    // card height so LANGUAGE/START/footer always sit inside the glass card
+    pub fn card_h(count: usize) -> i64 { rows_end(count) + 172 }
+
+    pub fn hit(mx: i64, my: i64, count: usize) -> super::Hit {
+        for i in 2..=4 {
+            let (x, y, w2, h) = chip(i);
+            if mx >= x && mx < x + w2 && my >= y && my < y + h { return super::Hit::Count(i); }
         }
-        // piece color chip
-        let c = PLAYER_COLORS[i];
-        fill_rect(fb, w, h, bx + 20, y + 15, 40, 40, rgb(c.0, c.1, c.2));
-        font::draw_text(fb, w, h, (bx + 80) as u32, (y + 26) as u32, &format!("PLAYER {}", i + 1), 3, rgb(230, 230, 240));
-        // HUMAN / AI toggle
-        let k = kinds[i];
-        let label = match k { Kind::Human => "HUMAN", Kind::Ai => "COMPUTER" };
-        let col = match k { Kind::Human => rgb(120, 220, 130), Kind::Ai => rgb(240, 160, 80) };
-        let tw = font::text_width(label, 3);
-        font::draw_text(fb, w, h, (bx + 600 - 30 - tw as i64) as u32, (y + 26) as u32, "<  >", 2, rgb(120, 130, 150));
-        font::draw_text(fb, w, h, (bx + 570 - tw as i64 - 40) as u32, (y + 26) as u32, label, 3, col);
-        y += 90;
+        for i in 0..count {
+            let (x, y, w2, h) = row(i);
+            let (px, py, pw, ph) = pill(i);
+            // pill first (it sits on top of the row); test the MOUSE against the pill rect
+            if mx >= px && mx < px + pw && my >= py && my < py + ph { return super::Hit::Pill(i); }
+            if mx >= x && mx < x + w2 && my >= y && my < y + h { return super::Hit::Row(i); }
+        }
+        for i in 0..4 {
+            let (x, y, w2, h) = lang(i, count);
+            if mx >= x && mx < x + w2 && my >= y && my < y + h { return super::Hit::Lang(i); }
+        }
+        let (x, y, w2, h) = netbtn(count);
+        if mx >= x && mx < x + w2 && my >= y && my < y + h { return super::Hit::Net; }
+        let (x, y, w2, h) = start(count);
+        if mx >= x && mx < x + w2 && my >= y && my < y + h { return super::Hit::Start; }
+        super::Hit::None
     }
-
-    font::draw_text_center(fb, w, h, (w / 2) as u32, 700, "UP/DOWN SELECT   LEFT/RIGHT CHANGE TYPE   2-4 PICK COUNT", 2, rgb(150, 165, 195));
-    font::draw_text_center(fb, w, h, (w / 2) as u32, 735, "PRESS ENTER TO START", 3, rgb(240, 240, 250));
 }
 
-pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str) {
-    // ---- right panel ----
+// ================= in-game hit testing (unified layout) =================
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum IHit {
+    None,
+    OptPill,
+    Opt(usize),        // options menu item
+    Buy,               // buy popup: BUY
+    Pass,              // buy popup: PASS
+    MortRow(usize),    // mortgage menu row
+    MortMort,          // mortgage button
+    MortUnmort,        // unmortgage button
+    GoNew,             // game over: new game
+    GoMenu,            // game over: main menu
+    TradeChip(bool, usize), // trade menu: toggle prop (col, row index)
+    TradeCash(usize, i32), // trade menu: (0=out,1=in, -1/+/step)
+    TradeTgt(i32),     // trade menu: cycle partner
+    TradePropose,      // trade menu: PROPOSE
+    EndTurn,           // END TURN button (after the move resolved)
+    TradeCancel,       // trade menu: CANCEL / close
+    TradeAccept,       // trade await: partner accepts
+    TradeReject,       // trade await: partner rejects
+    NetPopup(NetPopupAction), // join popup: join / not now
+    NetPanel(NetPanelAction), // lobby panel buttons
+}
+
+/// Everything the in-game hit test needs to know about visible UI.
+pub struct HitCtx {
+    pub w: usize,
+    pub h: usize,
+    pub buy: bool,       // buy popup showing (modal)
+    pub end: bool,       // END TURN button showing (clickable)
+    pub mort: bool,      // mortgage menu open (modal)
+    pub mort_rows: usize,
+    pub opt_open: bool,
+    pub game_over: bool, // game-over card (modal)
+    pub trade: bool,     // trade menu open (modal)
+    pub trade_await: bool, // trade: waiting for the human partner's answer
+    pub trade_rows: usize, // visible property rows per column
+    pub net_popup: bool,   // join popup showing (modal, topmost)
+    pub net_panel: bool,   // lobby panel open (modal)
+    pub np_host: bool,     // panel: we are the host
+    pub np_started: bool,  // panel: game started
+    pub np_active: bool,   // panel: playing the network game
+    pub np_humans: usize,  // panel: humans in lobby
+}
+
+pub mod ig {
+    use super::*;
+
+    pub const OPT_ITEMS: usize = 7;
+
+    fn inr(mx: i64, my: i64, x: i64, y: i64, rw: i64, rh: i64) -> bool {
+        mx >= x && mx < x + rw && my >= y && my < y + rh
+    }
+
+    pub fn opt_pill(h: usize) -> (i64, i64, i64, i64) { (14, h as i64 - 52, 190, 36) }
+    pub fn opt_card(h: usize) -> (i64, i64, i64, i64) {
+        let (x, y, _, _) = opt_pill(h);
+        let ch = 60 + OPT_ITEMS as i64 * 40 + 12;
+        (x, y - 10 - ch, 330, ch)
+    }
+    pub fn opt_item(i: usize, h: usize) -> (i64, i64, i64, i64) {
+        let (x, y, w2, _) = opt_card(h);
+        (x + 14, y + 52 + i as i64 * 40, w2 - 28, 34)
+    }
+
+    pub fn buy_card(w: usize) -> (i64, i64, i64, i64) {
+        let cx = (w as i64 - 340) / 2;
+        (cx - 250, 180, 500, 296)
+    }
+    pub fn buy_btn(which: usize, w: usize) -> (i64, i64, i64, i64) {
+        let (x, y, _, _) = buy_card(w);
+        if which == 0 { (x + 40, y + 224, 200, 56) } else { (x + 260, y + 224, 200, 56) }
+    }
+
+    /// END TURN button: big, bottom centre, clear of every other element.
+    pub fn end_btn(w: usize, h: usize) -> (i64, i64, i64, i64) {
+        ((w as i64 / 2 - 115), (h as i64 - 84), 230, 52)
+    }
+
+    // ---- trade menu layout (all rects derive from the card) ----
+    pub const TRADE_MAX_ROWS: usize = 12;
+    pub fn trade_card(w: usize, h: usize, rows: usize) -> (i64, i64, i64, i64) {
+        let vis = rows.min(TRADE_MAX_ROWS);
+        let cw = 680;
+        let ch = 236 + vis as i64 * 26;
+        ((w as i64 - 340) / 2 - cw / 2, (h as i64 - ch) / 2 - 10, cw, ch)
+    }
+    /// partner-cycle arrows flanking the subtitle line
+    pub fn trade_tgt(w: usize, h: usize, rows: usize, side: i32) -> (i64, i64, i64, i64) {
+        let (x, y, rw, _) = trade_card(w, h, rows);
+        if side < 0 { (x + 20, y + 50, 30, 24) } else { (x + rw - 50, y + 50, 30, 24) }
+    }
+    /// property row rect; col 0 = "you give", col 1 = "you get"
+    pub fn trade_row(w: usize, h: usize, rows: usize, col: usize, i: usize) -> (i64, i64, i64, i64) {
+        let (x, y, _, _) = trade_card(w, h, rows);
+        let cx = if col == 0 { x + 16 } else { x + 348 };
+        (cx, y + 100 + i as i64 * 26, 316, 24)
+    }
+    /// cash step buttons; side 0 = cash you add, side 1 = cash partner adds;
+    /// plus true = "+" button
+    pub fn trade_cash_btn(w: usize, h: usize, rows: usize, side: usize, plus: bool) -> (i64, i64, i64, i64) {
+        let (x, y, _, _) = trade_card(w, h, rows);
+        let cy = y + 100 + rows.min(TRADE_MAX_ROWS) as i64 * 26 + 10;
+        let cx = if side == 0 { x + 236 } else { x + 568 };
+        let bx = if plus { cx + 36 } else { cx };
+        (bx, cy, 32, 24)
+    }
+    /// main buttons: setup = PROPOSE / CANCEL; await = ACCEPT / REJECT
+    pub fn trade_btn(w: usize, h: usize, rows: usize, which: usize) -> (i64, i64, i64, i64) {
+        let (x, y, rw, _) = trade_card(w, h, rows);
+        let by = y + 100 + rows.min(TRADE_MAX_ROWS) as i64 * 26 + 48;
+        if which == 0 { (x + rw / 2 - 226, by, 210, 44) } else { (x + rw / 2 + 16, by, 180, 44) }
+    }
+
+    pub const MORT_MAX_ROWS: usize = 20;
+    pub fn mort_card(w: usize, _h: usize, rows: usize) -> (i64, i64, i64, i64) {
+        let bx = (w as i64 - 340) / 2 - 290;
+        let vis = rows.min(MORT_MAX_ROWS);
+        let bh = 66 + (vis as i64) * 24 + 62;
+        (bx, 60, 580, bh)
+    }
+    pub fn mort_row(i: usize, w: usize, h: usize, rows: usize) -> (i64, i64, i64, i64) {
+        let (x, y, wd, _) = mort_card(w, h, rows);
+        (x + 12, y + 58 + i as i64 * 24, wd - 24, 24)
+    }
+    pub fn mort_btn(which: usize, w: usize, h: usize, rows: usize) -> (i64, i64, i64, i64) {
+        let (x, y, wd, bh) = mort_card(w, h, rows);
+        if which == 0 { (x + 20, y + bh - 50, 260, 40) } else { (x + wd - 280, y + bh - 50, 260, 40) }
+    }
+
+    pub fn go_card(w: usize, h: usize) -> (i64, i64, i64, i64) {
+        ((w as i64 / 2 - 300), (h as i64 / 2 - 150), 600, 300)
+    }
+    pub fn go_btn(which: usize, w: usize, h: usize) -> (i64, i64, i64, i64) {
+        let (x, y, _, _) = go_card(w, h);
+        if which == 0 { (x + 60, y + 212, 220, 54) } else { (x + 320, y + 212, 220, 54) }
+    }
+
+    pub fn hit(mx: i64, my: i64, ctx: &HitCtx) -> IHit {
+        if ctx.net_popup {
+            let (x, y, rw, rh) = popup_btn(0, ctx.w, ctx.h);
+            if inr(mx, my, x, y, rw, rh) { return IHit::NetPopup(NetPopupAction::Join); }
+            let (x, y, rw, rh) = popup_btn(1, ctx.w, ctx.h);
+            if inr(mx, my, x, y, rw, rh) { return IHit::NetPopup(NetPopupAction::Later); }
+            return IHit::None;
+        }
+        if ctx.net_panel {
+            for (a, x, y, rw, rh, en) in panel_btn_layout(ctx.np_host, ctx.np_started, ctx.np_active, ctx.w, ctx.h) {
+                if en && inr(mx, my, x, y, rw, rh) { return IHit::NetPanel(a); }
+            }
+            return IHit::None;
+        }
+        if ctx.game_over {
+            let (x, y, rw, rh) = go_btn(0, ctx.w, ctx.h);
+            if inr(mx, my, x, y, rw, rh) { return IHit::GoNew; }
+            let (x, y, rw, rh) = go_btn(1, ctx.w, ctx.h);
+            if inr(mx, my, x, y, rw, rh) { return IHit::GoMenu; }
+            return IHit::None;
+        }
+        if ctx.end {
+            let (x, y, rw, rh) = end_btn(ctx.w, ctx.h);
+            if inr(mx, my, x, y, rw, rh) { return IHit::EndTurn; }
+        }
+        if ctx.buy {
+            let (x, y, rw, rh) = buy_btn(0, ctx.w);
+            if inr(mx, my, x, y, rw, rh) { return IHit::Buy; }
+            let (x, y, rw, rh) = buy_btn(1, ctx.w);
+            if inr(mx, my, x, y, rw, rh) { return IHit::Pass; }
+            return IHit::None;
+        }
+        if ctx.mort {
+            for i in 0..ctx.mort_rows.min(MORT_MAX_ROWS) {
+                let (x, y, rw, rh) = mort_row(i, ctx.w, ctx.h, ctx.mort_rows);
+                if inr(mx, my, x, y, rw, rh) { return IHit::MortRow(i); }
+            }
+            let (x, y, rw, rh) = mort_btn(0, ctx.w, ctx.h, ctx.mort_rows);
+            if inr(mx, my, x, y, rw, rh) { return IHit::MortMort; }
+            let (x, y, rw, rh) = mort_btn(1, ctx.w, ctx.h, ctx.mort_rows);
+            if inr(mx, my, x,y, rw, rh) { return IHit::MortUnmort; }
+            return IHit::None;
+        }
+        if ctx.trade {
+            let rows = ctx.trade_rows;
+            if ctx.trade_await {
+                let (x, y, rw, rh) = trade_btn(ctx.w, ctx.h, rows, 0);
+                if inr(mx, my, x, y, rw, rh) { return IHit::TradeAccept; }
+                let (x, y, rw, rh) = trade_btn(ctx.w, ctx.h, rows, 1);
+                if inr(mx, my, x, y, rw, rh) { return IHit::TradeReject; }
+                return IHit::None;
+            }
+            for i in 0..rows.min(TRADE_MAX_ROWS) {
+                let (x, y, rw, rh) = trade_row(ctx.w, ctx.h, rows, 0, i);
+                if inr(mx, my, x, y, rw, rh) { return IHit::TradeChip(false, i); }
+                let (x, y, rw, rh) = trade_row(ctx.w, ctx.h, rows, 1, i);
+                if inr(mx, my, x, y, rw, rh) { return IHit::TradeChip(true, i); }
+            }
+            for side in 0..2 {
+                let (x, y, rw, rh) = trade_cash_btn(ctx.w, ctx.h, rows, side, false);
+                if inr(mx, my, x, y, rw, rh) { return IHit::TradeCash(side, -1); }
+                let (x, y, rw, rh) = trade_cash_btn(ctx.w, ctx.h, rows, side, true);
+                if inr(mx, my, x, y, rw, rh) { return IHit::TradeCash(side, 1); }
+            }
+            let (x, y, rw, rh) = trade_tgt(ctx.w, ctx.h, rows, -1);
+            if inr(mx, my, x, y, rw, rh) { return IHit::TradeTgt(-1); }
+            let (x, y, rw, rh) = trade_tgt(ctx.w, ctx.h, rows, 1);
+            if inr(mx, my, x, y, rw, rh) { return IHit::TradeTgt(1); }
+            let (x, y, rw, rh) = trade_btn(ctx.w, ctx.h, rows, 0);
+            if inr(mx, my, x, y, rw, rh) { return IHit::TradePropose; }
+            let (x, y, rw, rh) = trade_btn(ctx.w, ctx.h, rows, 1);
+            if inr(mx, my, x, y, rw, rh) { return IHit::TradeCancel; }
+            return IHit::None; // modal: swallow everything else
+        }
+        let (x, y, rw, rh) = opt_pill(ctx.h);
+        if inr(mx, my, x, y, rw, rh) { return IHit::OptPill; }
+        if ctx.opt_open {
+            for i in 0..OPT_ITEMS {
+                let (x, y, rw, rh) = opt_item(i, ctx.h);
+                if inr(mx, my, x, y, rw, rh) { return IHit::Opt(i); }
+            }
+        }
+        IHit::None
+    }
+}
+
+fn text_shadow(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, s: &str, scale: u32, col: u32) {
+    font::draw_text(fb, w, h, (x + 2) as u32, (y + 2) as u32, s, scale, rgb(5, 8, 16));
+    font::draw_text(fb, w, h, x as u32, y as u32, s, scale, col);
+}
+
+fn text_center_shadow(fb: &mut [u32], w: usize, h: usize, cx: i64, y: i64, s: &str, scale: u32, col: u32) {
+    let tw = s.len() as i64 * 6 * scale as i64 - scale as i64;
+    let x = cx - tw / 2;
+    text_shadow(fb, w, h, x, y, s, scale, col);
+}
+
+pub fn draw_setup(
+    fb: &mut [u32], w: usize, h: usize,
+    count: usize, kinds: &[Kind; 4], sel: usize,
+    lang: crate::game::Language, hover: Hit, t: f32, net_connected: bool,
+) {
+    dim_screen(fb, w, h, 3, rgb(8, 11, 22));
+
+    // ---------- main glass card ----------
+    let cx0 = layout::MX0 - 24;
+    let cy0 = 64;
+    let cw = (layout::MX1 - layout::MX0) + 48;
+    let ch = layout::card_h(count);
+    // drop shadow
+    for s in (0..10).rev() {
+        gloss_rect(fb, w, h, cx0 - s, cy0 - s + 4, cw + 2 * s, ch + 2 * s, 22 + s,
+            rgb(0, 0, 0), rgb(0, 0, 0), rgb(0, 0, 0));
+    }
+    // glass body (vertical navy gradient)
+    gloss_rect(fb, w, h, cx0, cy0, cw, ch, 22, CARD_TOP, CARD_BOT, CARD_EDGE);
+    // top highlight line (glass edge)
+    fill_rect(fb, w, h, cx0 + 22, cy0 + 1, cw - 44, 1, rgb(150, 180, 230));
+    // red MONOPOLY accent bar near the top of the card (above the title, no overlap)
+    gloss_rect(fb, w, h, cx0 + 24, cy0 + 14, cw - 48, 5, 2, rgb(230, 60, 55), rgb(150, 20, 25), rgb(0, 0, 0));
+    // gold corner brackets - classic tray look
+    brackets(fb, w, h, cx0, cy0, cw, ch);
+
+    // ---------- title with gold gradient ----------
+    title_gradient(fb, w, h, (layout::MX0 + layout::MX1) / 2, 92, "MONOPOLY 3D", 6);
+    // soft shadow under title
+    font::draw_text_center(fb, w, h, ((layout::MX0 + layout::MX1) / 2) as u32, (92 + 7 * 6 + 8) as u32,
+        "THE CLASSIC PROPERTY GAME", 2, rgb(160, 175, 210));
+
+    // ---------- player count ----------
+    text_shadow(fb, w, h, layout::MX0 + 24, 196, "PLAYERS", 2, rgb(170, 185, 215));
+    for i in 2..=4 {
+        let (x, y, w2, h2) = layout::chip(i);
+        let is_sel = i == count;
+        let hov = hover == Hit::Count(i);
+        let (top, bot, brd, txt) = if is_sel {
+            (rgb(90, 150, 255), rgb(30, 70, 190), rgb(160, 200, 255), rgb(255, 255, 255))
+        } else if hov {
+            (rgb(88, 110, 158), rgb(38, 50, 80), rgb(160, 190, 240), rgb(240, 244, 252))
+        } else {
+            (rgb(46, 58, 88), rgb(22, 28, 46), rgb(70, 90, 130), rgb(180, 190, 210))
+        };
+        gloss_rect(fb, w, h, x, y, w2, h2, 10, top, bot, brd);
+        text_center_shadow(fb, w, h, x + w2 / 2, y + (h2 - 7 * 4) / 2, &format!("{}", i), 4, txt);
+    }
+
+    // ---------- player rows ----------
+    for i in 0..count {
+        let (x, y, w2, h2) = layout::row(i);
+        let active = i == sel;
+        let hov = matches!(hover, Hit::Row(j) | Hit::Pill(j) if j == i);
+        let (top, bot) = if active {
+            (rgb(52, 70, 112), rgb(26, 36, 62))
+        } else if hov {
+            (rgb(50, 66, 104), rgb(24, 32, 54))
+        } else {
+            (rgb(30, 40, 66), rgb(15, 20, 36))
+        };
+        gloss_rect(fb, w, h, x, y, w2, h2, 12, top, bot, if active { GOLD } else { rgb(70, 90, 130) });
+
+        // gold selection arrow pointing at the row
+        if active {
+            let ay = y + h2 / 2;
+            for k in 0..9 {
+                fill_rect(fb, w, h, x - 20 + k, ay - k, 1, 2 * k + 1, GOLD);
+            }
+            fill_rect(fb, w, h, x - 11, ay - 9, 1, 19, GOLD);
+        }
+
+        // token chip: glossy color ball
+        let c = PLAYER_COLORS[i];
+        let bx = x + 16;
+        let by = y + (h2 - 44) / 2;
+        for py2 in 0..44 {
+            let vy = py2 as f32 / 43.0;
+            let sheen = if vy < 0.4 { 0.55 * (1.0 - vy / 0.4) } else { 0.0 };
+            let base = mix(rgb(c.0, c.1, c.2), rgb(c.0 / 3, c.1 / 3, c.2 / 3), vy);
+            let col = mix(base, rgb(255, 255, 255), sheen);
+            // sphere profile
+            let half = 22.0 * (1.0 - (vy * 2.0 - 1.0) * (vy * 2.0 - 1.0)).max(0.0).sqrt();
+            let x0 = (bx as f32 + 22.0 - half).round() as i64;
+            let x1 = (bx as f32 + 22.0 + half).round() as i64;
+            for px in x0..x1 {
+                fill_rect(fb, w, h, px, by + py2, 1, 1, col);
+            }
+        }
+
+        text_shadow(fb, w, h, x + 72, y + 12, &format!("PLAYER {}", i + 1), 2, rgb(240, 242, 250));
+        // small subtitle per kind
+        let sub = match kinds[i] { Kind::Human => "A HUMAN PLAYER", Kind::Ai => "PLAYED BY THE COMPUTER" };
+        text_shadow(fb, w, h, x + 72, y + 38, sub, 1, rgb(140, 152, 180));
+
+        // HUMAN / COMPUTER pill
+        let (px2, py3, pw, ph) = layout::pill(i);
+        let hovp = hover == Hit::Pill(i);
+        let k = kinds[i];
+        let (top, bot, brd) = match k {
+            Kind::Human => (rgb(90, 200, 120), rgb(28, 110, 55), rgb(150, 240, 170)),
+            Kind::Ai => (rgb(250, 170, 70), rgb(170, 80, 20), rgb(255, 210, 140)),
+        };
+        let (top, bot, brd) = if hovp { (mix(top, rgb(255,255,255), 0.25), bot, mix(brd, rgb(255,255,255), 0.3)) } else { (top, bot, brd) };
+        gloss_rect(fb, w, h, px2, py3, pw, ph, 12, top, bot, brd);
+        let label = match k { Kind::Human => "< HUMAN >", Kind::Ai => "< COMPUTER >" };
+        text_center_shadow(fb, w, h, px2 + pw / 2, py3 + (ph - 21) / 2, label, 3, rgb(255, 255, 255));
+    }
+
+    // ---------- language row ----------
+    text_shadow(fb, w, h, layout::MX0 + 24, layout::rows_end(count) + 6, "LANGUAGE", 2, rgb(170, 185, 215));
+    let lang_order = [crate::game::Language::English, crate::game::Language::Dutch, crate::game::Language::British, crate::game::Language::German];
+    for (li, &l) in lang_order.iter().enumerate() {
+        let (x, y, w2, h2) = layout::lang(li, count);
+        let is_sel = l == lang;
+        let hov = hover == Hit::Lang(li);
+        let (top, bot, brd, txt) = if is_sel {
+            (rgb(230, 70, 65), rgb(140, 25, 30), rgb(255, 170, 150), rgb(255, 255, 255))
+        } else if hov {
+            (rgb(88, 110, 158), rgb(38, 50, 80), rgb(160, 190, 240), rgb(240, 244, 252))
+        } else {
+            (rgb(46, 58, 88), rgb(22, 28, 46), rgb(70, 90, 130), rgb(180, 190, 210))
+        };
+        gloss_rect(fb, w, h, x, y, w2, h2, 10, top, bot, brd);
+        let code = l.name();
+        text_center_shadow(fb, w, h, x + w2 / 2, y + (h2 - 21) / 2, code, 3, txt);
+    }
+
+    // ---------- NETWORK button ----------
+    {
+        let (x, y, w2, h2) = layout::netbtn(count);
+        let hov = hover == Hit::Net;
+        let (top, bot, brd) = if net_connected {
+            if hov { (rgb(80, 210, 130), rgb(25, 130, 70), rgb(170, 250, 200)) }
+            else { (rgb(50, 170, 100), rgb(18, 100, 55), rgb(130, 220, 170)) }
+        } else if hov {
+            (rgb(88, 110, 158), rgb(38, 50, 80), rgb(160, 190, 240))
+        } else {
+            (rgb(46, 58, 88), rgb(22, 28, 46), rgb(70, 90, 130))
+        };
+        gloss_rect(fb, w, h, x, y, w2, h2, 10, top, bot, brd);
+        text_center_shadow(fb, w, h, x + w2 / 2, y + (h2 - 14) / 2, "NETWORK", 2, rgb(240, 244, 252));
+        if net_connected {
+            fill_rect(fb, w, h, x + 8, y + 8, 6, 6, rgb(120, 255, 160));
+        }
+    }
+
+    // ---------- START button (pulsing) ----------
+    {
+        let (x, y, w2, h2) = layout::start(count);
+        let hov = hover == Hit::Start;
+        let pulse = 0.5 + 0.5 * (t * 2.4).sin();
+        let base_top = if hov { rgb(120, 230, 140) } else { mix(rgb(70, 190, 95), rgb(100, 220, 120), pulse * 0.5) };
+        let base_bot = if hov { rgb(35, 130, 70) } else { rgb(20, 110, 55) };
+        // glow under the button
+        for s in (0..6).rev() {
+            gloss_rect(fb, w, h, x - s, y - s, w2 + 2 * s, h2 + 2 * s, 16 + s,
+                rgb(20, 60, 30), rgb(20, 60, 30), rgb(20, 60, 30));
+        }
+        gloss_rect(fb, w, h, x, y, w2, h2, 14, base_top, base_bot, rgb(200, 255, 210));
+        text_center_shadow(fb, w, h, x + w2 / 2, y + (h2 - 28) / 2, "START GAME", 4, rgb(255, 255, 255));
+    }
+
+    // ---------- footer hints ----------
+    text_center_shadow(fb, w, h, (layout::MX0 + layout::MX1) / 2, layout::rows_end(count) + 160,
+        "MOUSE OR ARROWS TO CHOOSE - ENTER STARTS", 1, rgb(130, 145, 175));
+}
+
+// ================= property chips (small colored images, no street names) ==
+
+/// Small glossy chip for one owned property: group color fill, owner-colored
+/// border, green pips for houses, red bar for a hotel, dark + "M" if mortgaged.
+fn prop_chip(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, space: usize,
+             owner: (u8, u8, u8), mortgaged: bool, houses: u8) {
+    use crate::game::TileKind;
+    let t = &crate::game::BOARD[space];
+    let base = match t.kind {
+        TileKind::Property => t.group.map(|g| g.color()).unwrap_or((150, 150, 155)),
+        TileKind::Railroad => (104, 110, 122),
+        TileKind::Utility => (168, 178, 190),
+        _ => (140, 145, 155),
+    };
+    let base = if mortgaged { mix(rgb(base.0, base.1, base.2), rgb(28, 30, 40), 0.62) } else { rgb(base.0, base.1, base.2) };
+    gloss_rect(fb, w, h, x, y, 16, 16, 3,
+        mix(base, rgb(255, 255, 255), 0.30), mix(base, rgb(0, 0, 0), 0.28),
+        rgb(owner.0, owner.1, owner.2));
+    if mortgaged {
+        // tiny white M so a mortgage is visible even on dark chips
+        text_center_shadow(fb, w, h, x + 8, y + 4, "M", 1, rgb(240, 240, 245));
+    }
+    match houses {
+        1..=3 => {
+            for k in 0..houses as i64 {
+                fill_rect(fb, w, h, x + 2 + k * 4, y + 1, 3, 3, rgb(40, 210, 90));
+            }
+        }
+        4 => fill_rect(fb, w, h, x + 2, y + 11, 12, 4, rgb(235, 60, 55)),
+        _ => {}
+    }
+}
+
+// ================= in-game UI =================
+
+pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
+                    my_turn: bool, ihit: IHit, t: f32) {
+    let cur = &g.players[g.current];
+    // in a network game the buy popup belongs to the player whose turn it
+    // is - everyone else just watches the decision
+    let buy_showing = g.phase == Phase::Buy && !cur.is_ai() && my_turn;
+
+    // ---- prompt pill: top center over the board (was a left panel) ----
+    if !prompt.is_empty() {
+        let cx = (w as i64 - 340) / 2;
+        let sc = 2u32;
+        let tw = prompt.len() as i64 * 6 * sc as i64 - sc as i64;
+        let pw = tw + 36;
+        let pxp = cx - pw / 2;
+        gloss_rect(fb, w, h, pxp, 14, pw, 34, 12,
+            rgb(24, 32, 56), rgb(12, 16, 30), rgb(120, 145, 200));
+        font::draw_text(fb, w, h, (pxp + 18) as u32, 24, prompt, sc, rgb(250, 225, 130));
+    }
+
+    // ---- right panel (glass card, full height): players + properties + log ----
     let px = (w - 340) as i64;
-    panel(fb, w, h, px, 10, 330, (h - 20) as i64);
+    let py = 10i64;
+    let pw = 330i64;
+    let ph = h as i64 - 20;
+    for s in (0..6).rev() {
+        gloss_rect(fb, w, h, px - s, py - s + 3, pw + 2 * s, ph + 2 * s, 16 + s,
+            rgb(0, 0, 0), rgb(0, 0, 0), rgb(0, 0, 0));
+    }
+    gloss_rect(fb, w, h, px, py, pw, ph, 14, CARD_TOP, CARD_BOT, CARD_EDGE);
+    fill_rect(fb, w, h, px + 14, py + 1, pw - 28, 1, rgb(150, 180, 230));
+    gloss_rect(fb, w, h, px + 12, py + 8, pw - 24, 4, 2, rgb(230, 60, 55), rgb(150, 20, 25), rgb(0, 0, 0));
+    brackets(fb, w, h, px, py, pw, ph);
 
-    font::draw_text(fb, w, h, (px + 16) as u32, 26, "MONOPOLY 3D", 3, rgb(240, 240, 250));
-    fill_rect(fb, w, h, px + 12, 52, 306, 2, rgb(70, 90, 130));
+    let ix = px + 12; // inner x
+    let iw = pw - 24;
 
-    // dice
+    // header + dice
+    title_gradient(fb, w, h, px + pw / 2, py + 18, "MONOPOLY 3D", 2);
     let d = g.dice;
     let dbl = d[0] == d[1];
     let ds = format!("DICE: {} + {} = {}{}", d[0], d[1], d[0] + d[1], if dbl { "  DOUBLE!" } else { "" });
-    font::draw_text(fb, w, h, (px + 16) as u32, 66, &ds, 2, if dbl { rgb(250, 210, 90) } else { rgb(190, 200, 220) });
+    text_center_shadow(fb, w, h, px + pw / 2, py + 40, &ds, 1,
+        if dbl { rgb(250, 210, 90) } else { rgb(190, 200, 220) });
 
-    // players
-    let mut y = 100;
+    // ---- player cards with owned-property chips ----
+    let mut y = py + 56;
     for (i, p) in g.players.iter().enumerate() {
-        let cur = i == g.current && g.phase != Phase::GameOver;
-        let bg = if cur { rgb(35, 48, 78) } else { rgb(20, 26, 42) };
-        fill_rect(fb, w, h, px + 10, y, 310, 74, bg);
-        if !p.alive {
-            fill_rect(fb, w, h, px + 10, y, 310, 74, rgb(15, 15, 20));
-        }
+        let curp = i == g.current && g.phase != Phase::GameOver;
+        let props = g.player_props(i);
+        let chip_rows = if props.is_empty() { 0 } else { (props.len() + 15) / 16 };
+        let chh = 46 + chip_rows as i64 * 20;
+        let (top, bot) = if curp { (rgb(52, 70, 112), rgb(26, 36, 62)) } else { (rgb(28, 38, 62), rgb(14, 19, 34)) };
+        gloss_rect(fb, w, h, ix, y, iw, chh, 10, top, bot, if curp { GOLD } else { rgb(70, 90, 130) });
+
+        // glossy color ball
         let c = p.color;
-        fill_rect(fb, w, h, px + 18, y + 8, 16, 58, rgb(c.0, c.1, c.2));
+        let bs = 26;
+        let bx = ix + 10;
+        let by = y + 10;
+        for py2 in 0..bs {
+            let vy = py2 as f32 / (bs - 1) as f32;
+            let sheen = if vy < 0.4 { 0.55 * (1.0 - vy / 0.4) } else { 0.0 };
+            let base = mix(rgb(c.0, c.1, c.2), rgb(c.0 / 3, c.1 / 3, c.2 / 3), vy);
+            let col = mix(base, rgb(255, 255, 255), sheen);
+            let half = (bs / 2) as f32 * (1.0 - (vy * 2.0 - 1.0) * (vy * 2.0 - 1.0)).max(0.0).sqrt();
+            let x0 = (bx as f32 + bs as f32 / 2.0 - half).round() as i64;
+            let x1 = (bx as f32 + bs as f32 / 2.0 + half).round() as i64;
+            for pxx in x0..x1 { fill_rect(fb, w, h, pxx, by + py2, 1, 1, col); }
+        }
+
         if p.alive {
-            let tag = match p.kind { Kind::Human => "", Kind::Ai => " [AI]" };
-            font::draw_text(fb, w, h, (px + 44) as u32, (y + 8) as u32, &format!("{}{}", p.name, tag), 2, rgb(235, 235, 245));
-            font::draw_text(fb, w, h, (px + 44) as u32, (y + 26) as u32, &format!("CASH: ${}", p.cash), 2, rgb(140, 230, 150));
-            let nprops = g.player_props(i).len();
-            let mut nhouses = 0;
-            for s in g.player_props(i) { nhouses += g.houses[s] as u32; }
-            font::draw_text(fb, w, h, (px + 44) as u32, (y + 44) as u32,
-                &format!("PROPERTIES: {}   BUILDINGS: {}", nprops, nhouses), 1, rgb(170, 180, 200));
+            let tag = match p.kind { Kind::Human => "", Kind::Ai => " AI" };
+            text_shadow(fb, w, h, ix + 44, y + 6, &format!("{}{}", p.name, tag), 1, rgb(240, 242, 250));
+            text_shadow(fb, w, h, ix + 44, y + 18, &format!("CASH: {}{}", g.language.cur(), p.cash), 1, rgb(140, 230, 150));
+            // right-aligned status tags
+            let mut rx = ix + iw - 8;
             if p.in_jail {
-                font::draw_text(fb, w, h, (px + 220) as u32, (y + 8) as u32, "IN JAIL", 1, rgb(250, 120, 90));
-            } else if !p.alive {
-                font::draw_text(fb, w, h, (px + 200) as u32, (y + 8) as u32, "BANKRUPT", 1, rgb(200, 60, 60));
+                let s = "JAIL";
+                rx -= s.len() as i64 * 6;
+                text_shadow(fb, w, h, rx, y + 6, s, 1, rgb(250, 150, 90));
             }
-            if cur {
-                font::draw_text(fb, w, h, (px + 288) as u32, (y + 30) as u32, ">", 3, rgb(250, 210, 90));
+            if !p.in_jail {
+                let s = if curp { "TURN" } else { "" };
+                if !s.is_empty() {
+                    rx -= s.len() as i64 * 6 + 4;
+                    text_shadow(fb, w, h, rx, y + 6, s, 1, GOLD);
+                }
+            }
+            if curp {
+                // gold arrow at the right edge
+                let ay = y + chh / 2;
+                for k in 0..7 {
+                    fill_rect(fb, w, h, ix + iw - 6 - k, ay + k - 3, 1, 7 - 2 * k, GOLD);
+                }
+            }
+            // owned property chips (small colored images, no street names)
+            for (k, &s) in props.iter().enumerate() {
+                let col = k % 16;
+                let row = k / 16;
+                prop_chip(fb, w, h, ix + 10 + col as i64 * 19, y + 32 + row as i64 * 20,
+                    s, c, g.mortgaged[s], g.houses[s]);
             }
         } else {
-            font::draw_text(fb, w, h, (px + 44) as u32, (y + 26) as u32, &format!("{} - BANKRUPT", p.name), 2, rgb(120, 80, 80));
+            text_shadow(fb, w, h, ix + 44, y + 12, &format!("{} - BANKRUPT", p.name), 1, rgb(150, 100, 100));
         }
-        y += 80;
+        y += chh + 6;
     }
 
-    // current space info
-    y += 6;
-    fill_rect(fb, w, h, px + 10, y, 310, 2, rgb(70, 90, 130));
+    // ---- current space ----
+    y += 2;
+    fill_rect(fb, w, h, ix, y, iw, 2, rgb(70, 90, 130));
+    y += 10;
+    let space = cur.pos;
+    let tile = &crate::game::BOARD[space];
+    text_shadow(fb, w, h, ix, y, "CURRENT SPACE:", 1, rgb(150, 165, 195));
     y += 12;
-    let cp = &g.players[g.current];
-    let space = cp.pos;
-    let t = &crate::game::BOARD[space];
-    font::draw_text(fb, w, h, (px + 16) as u32, y as u32, "CURRENT SPACE:", 1, rgb(150, 165, 195));
-    y += 18;
-    font::draw_text(fb, w, h, (px + 16) as u32, y as u32, t.name, 2, rgb(240, 240, 250));
-    y += 22;
+    let name = tile.name;
+    text_shadow(fb, w, h, ix, y, name, 2, rgb(240, 240, 250));
+    y += 20;
     let mut info = String::new();
-    if t.price > 0 { info = format!("PRICE: ${}", t.price); }
-    match t.group {
-        Some(gr) => info = format!("{} GROUP  {}", gr.name(), info),
-        None => {}
+    if tile.price > 0 { info = format!("PRICE: {}{}", g.language.cur(), tile.price); }
+    if let Some(gr) = tile.group { info = format!("{}  {}", gr.name(), info); }
+    if !info.is_empty() {
+        text_shadow(fb, w, h, ix, y, &info, 1, rgb(170, 180, 200));
+        y += 12;
     }
-    font::draw_text(fb, w, h, (px + 16) as u32, y as u32, &info, 1, rgb(170, 180, 200));
-    y += 16;
     match g.owner[space] {
         Some(o) => {
             let rent = g.rent_of(space, 1);
             let houses = g.houses[space];
             let hs = if houses == 4 { "HOTEL".to_string() } else if houses > 0 { format!("{} HOUSES", houses) } else { String::new() };
-            font::draw_text(fb, w, h, (px + 16) as u32, y as u32,
-                &format!("OWNER: {}  RENT: ${} {}", g.players[o].name, rent, hs), 1, rgb(230, 200, 130));
+            let mort_tag = if g.mortgaged[space] { "  [MORTGAGED]" } else { "" };
+            let rent_txt = if g.mortgaged[space] { "NO RENT" } else { &format!("RENT: {}{}", g.language.cur(), rent) };
+            text_shadow(fb, w, h, ix, y, &format!("OWNER: {}  {} {}{}", g.players[o].name, rent_txt, hs, mort_tag), 1, rgb(230, 200, 130));
         }
         None => {
-            font::draw_text(fb, w, h, (px + 16) as u32, y as u32, "OWNER: THE BANK", 1, rgb(150, 160, 180));
+            text_shadow(fb, w, h, ix, y, "OWNER: THE BANK", 1, rgb(150, 160, 180));
         }
     }
 
-    // ---- prompt bar ----
-    let pb_y = (h - 256) as i64;
-    panel(fb, w, h, 10, pb_y, 640, 46);
-    font::draw_text(fb, w, h, 26, (pb_y + 14) as u32, prompt, 2, rgb(250, 225, 130));
-
-    // ---- log ----
-    let log_y = (h - 186) as i64;
-    panel(fb, w, h, 10, log_y, 640, 146);
-    let n = g.log.len().min(7);
+    // ---- log (moved here from the left side) ----
+    y += 12;
+    fill_rect(fb, w, h, ix, y, iw, 2, rgb(70, 90, 130));
+    y += 8;
+    text_shadow(fb, w, h, ix, y, "LOG:", 1, rgb(150, 165, 195));
+    y += 12;
+    let avail = (py + ph - 12 - y) / 11;
+    let n = g.log.len().min(avail as usize);
+    let max_chars = (iw / 6) as usize;
     for (k, line) in g.log[g.log.len() - n..].iter().enumerate() {
+        let shown: String = line.chars().take(max_chars).collect();
         let col = if line.starts_with("***") || line.starts_with("!!") {
             rgb(250, 120, 90)
-        } else if k == n - 1 {
+        } else if k == n.saturating_sub(1) {
             rgb(235, 235, 245)
         } else {
             rgb(140, 152, 175)
         };
-        font::draw_text(fb, w, h, 26, (log_y + 10 + k as i64 * 19) as u32, line, 2, col);
+        text_shadow(fb, w, h, ix, y + k as i64 * 11, &shown, 1, col);
     }
 
-    // ---- controls ----
-    font::draw_text(fb, w, h, 16, (h - 26) as u32,
-        "SPACE ROLL   B BUY   P PASS   J JAIL FEE   H BUILD   ARROWS/R ROTATE   +/- ZOOM   ESC QUIT", 1, rgb(110, 122, 145));
+    // ---- buy / actions popup (unified card) ----
+    if buy_showing {
+        if let Some(sp) = g.buy_space {
+            draw_buy_popup(fb, w, h, g, sp, ihit, t);
+        }
+    }
+
+    // ---- END TURN button: the move is resolved, trade/mortgage/build
+    // time is up when this gets pressed. Stands out: big, gold, pulsing ----
+    if g.phase == Phase::Roll && g.awaiting_end && !cur.is_ai() && my_turn {
+        let (x, y, bw, bh) = ig::end_btn(w, h);
+        let pulse = 0.5 + 0.5 * (t * 3.0).sin();
+        let bg = mix(rgb(40, 70, 32), rgb(62, 108, 44), pulse);
+        let border = if ihit == IHit::EndTurn { rgb(255, 235, 140) } else { rgb(214, 190, 84) };
+        gloss_rect(fb, w, h, x, y, bw, bh, 12, bg, mix(bg, rgb(0, 0, 0), 0.35), border);
+        let label = "END TURN  [E]";
+        let tw = label.len() as i64 * 12;
+        text_shadow(fb, w, h, x + (bw - tw) / 2, y + (bh - 16) / 2, label, 2, rgb(255, 246, 205));
+    }
 }
 
-/// Draw price labels on tiles and floating player markers, projected from 3D.
-pub fn draw_board_labels(fb: &mut [u32], w: usize, h: usize, g: &Game, cam: &crate::render::Camera) {
-    // NOTE: per-tile name/price labels removed: the high-res board print
-    // (assets/board.raw) already carries all names and prices.
+/// Buy/actions popup shown when a human lands on an unowned property.
+pub fn draw_buy_popup(fb: &mut [u32], w: usize, h: usize, g: &Game, space: usize, ihit: IHit, t: f32) {
+    let tile = &crate::game::BOARD[space];
+    let (x, y, rw, rh) = ig::buy_card(w);
+    menu_card(fb, w, h, x, y, rw, rh, "FOR SALE", 3);
 
-    // floating P1..P4 markers above the pawns
-    let offsets = [(-0.24_f32, -0.24_f32), (0.24, -0.24), (-0.24, 0.24), (0.24, 0.24)];
+    // big group color swatch
+    use crate::game::TileKind;
+    let sw = match tile.kind {
+        TileKind::Property => tile.group.map(|gr| gr.color()).unwrap_or((150, 150, 155)),
+        TileKind::Railroad => (104, 110, 122),
+        TileKind::Utility => (168, 178, 190),
+        _ => (150, 150, 155),
+    };
+    gloss_rect(fb, w, h, x + 30, y + 66, 52, 34, 6,
+        mix(rgb(sw.0, sw.1, sw.2), rgb(255, 255, 255), 0.30),
+        mix(rgb(sw.0, sw.1, sw.2), rgb(0, 0, 0), 0.25), rgb(220, 228, 245));
+
+    // name + price
+    text_shadow(fb, w, h, x + 98, y + 64, tile.name, 2, rgb(245, 246, 252));
+    let price_txt = format!("PRICE:  {}{}", g.language.cur(), tile.price);
+    text_shadow(fb, w, h, x + 98, y + 86, &price_txt, 2, GOLD);
+
+    // info lines
+    let mut info = String::new();
+    if let Some(gr) = tile.group { info = format!("{} GROUP", gr.name()); }
+    else { info = match tile.kind { TileKind::Railroad => "RAILROAD", TileKind::Utility => "UTILITY", _ => "" }.to_string(); }
+    text_shadow(fb, w, h, x + 30, y + 122, &info, 1, rgb(170, 182, 205));
+    if tile.kind == TileKind::Property || tile.kind == TileKind::Railroad || tile.kind == TileKind::Utility {
+        let rent = g.rent_of(space, 1);
+        let rent_txt = if tile.group.is_some() {
+            let hc = if tile.house_cost > 0 { format!("   HOUSE/HOTEL COST: {}{}", g.language.cur(), tile.house_cost) } else { String::new() };
+            format!("RENT: {}{}{}", g.language.cur(), rent, hc)
+        } else {
+            format!("RENT: {}{}", g.language.cur(), rent)
+        };
+        text_shadow(fb, w, h, x + 30, y + 136, &rent_txt, 1, rgb(170, 182, 205));
+    }
+    let cash = g.players[g.current].cash;
+    let afford = cash >= tile.price;
+    if !afford {
+        text_shadow(fb, w, h, x + 30, y + 156, &format!("NOT ENOUGH CASH ({}{})", g.language.cur(), cash), 1, rgb(250, 130, 100));
+    }
+
+    // BUY / PASS buttons
+    let pulse = 0.5 + 0.5 * (t * 2.4).sin();
+    for which in 0..2 {
+        let (bx, by, bw, bh) = ig::buy_btn(which, w);
+        let hov = match which { 0 => ihit == IHit::Buy, _ => ihit == IHit::Pass };
+        let (top, bot, brd, label) = if which == 0 {
+            let tt = if afford { mix(rgb(70, 190, 95), rgb(110, 225, 130), pulse * 0.6) } else { rgb(70, 80, 95) };
+            (if hov { mix(tt, rgb(255,255,255), 0.25) } else { tt }, rgb(20, 110, 55), rgb(200, 255, 210), "BUY  (B)")
+        } else {
+            (if hov { rgb(235, 110, 100) } else { rgb(190, 75, 70) }, rgb(120, 30, 30), rgb(255, 190, 175), "PASS  (P)")
+        };
+        let (top, bot, brd) = if which == 0 && !afford { (rgb(70, 80, 95), rgb(40, 46, 58), rgb(120, 130, 150)) } else { (top, bot, brd) };
+        gloss_rect(fb, w, h, bx, by, bw, bh, 12, top, bot, brd);
+        text_center_shadow(fb, w, h, bx + bw / 2, by + (bh - 21) / 2, label, 3, rgb(255, 255, 255));
+    }
+}
+
+/// Compact glass OPTIONS pill, bottom-left corner (was: big left panels).
+pub fn draw_options_pill(fb: &mut [u32], w: usize, h: usize, open: bool, ihit: IHit) {
+    let (x, y, rw, rh) = ig::opt_pill(h);
+    let hov = ihit == IHit::OptPill;
+    let (top, bot) = if open {
+        (rgb(88, 110, 158), rgb(38, 50, 80))
+    } else if hov {
+        (rgb(70, 90, 132), rgb(30, 40, 64))
+    } else {
+        (rgb(40, 52, 82), rgb(18, 24, 40))
+    };
+    gloss_rect(fb, w, h, x, y, rw, rh, 10, top, bot, if hov || open { rgb(160, 190, 240) } else { rgb(90, 120, 180) });
+    text_center_shadow(fb, w, h, x + rw / 2, y + (rh - 14) / 2, "OPTIONS  [TAB]", 2, rgb(235, 240, 250));
+}
+
+pub struct OptState<'a> {
+    pub lang: &'a str,
+    pub spin: bool,
+    pub net: &'a str,
+}
+
+/// The options menu itself - opens above the pill, bottom-left.
+pub fn draw_options_menu(fb: &mut [u32], w: usize, h: usize, st: &OptState, ihit: IHit) {
+    let (x, y, rw, rh) = ig::opt_card(h);
+    menu_card(fb, w, h, x, y, rw, rh, "OPTIONS", 2);
+
+    let items: [(&str, &str); ig::OPT_ITEMS] = [
+        ("LANGUAGE", st.lang),
+        ("CAMERA SPIN", if st.spin { "ON" } else { "OFF" }),
+        ("NETWORK", st.net),
+        ("TRADE MENU", "T"),
+        ("MORTGAGE MENU", "M"),
+        ("MAIN MENU", ""),
+        ("QUIT GAME", "ESC"),
+    ];
+    for i in 0..ig::OPT_ITEMS {
+        let (ix, iy, iw, ih) = ig::opt_item(i, h);
+        let hov = ihit == IHit::Opt(i);
+        let danger = i >= 5;
+        let (top, bot, brd) = if hov {
+            if danger { (rgb(150, 60, 55), rgb(80, 25, 25), rgb(230, 150, 140)) }
+            else { (rgb(88, 110, 158), rgb(38, 50, 80), rgb(160, 190, 240)) }
+        } else {
+            (rgb(38, 50, 78), rgb(20, 26, 44), rgb(80, 100, 140))
+        };
+        gloss_rect(fb, w, h, ix, iy, iw, ih, 8, top, bot, brd);
+        text_shadow(fb, w, h, ix + 12, iy + (ih - 14) / 2, items[i].0, 2, rgb(235, 240, 250));
+        if !items[i].1.is_empty() {
+            // value pill on the right
+            let vw = items[i].1.len() as i64 * 6 + 14;
+            let vx = ix + iw - vw - 8;
+            gloss_rect(fb, w, h, vx, iy + (ih - 20) / 2, vw, 20, 6,
+                rgb(60, 78, 116), rgb(30, 40, 64), rgb(120, 150, 200));
+            text_center_shadow(fb, w, h, vx + vw / 2, iy + (ih - 7) / 2, items[i].1, 1, rgb(220, 228, 245));
+        }
+    }
+}
+
+/// Glossy mortgage menu (unified card), centered over the board.
+pub fn draw_mortgage_panel(fb: &mut [u32], w: usize, h: usize, g: &Game, sel_idx: usize, ihit: IHit) {
+    let p = g.current;
+    let props = g.player_props(p);
+    let (x, y, rw, rh) = ig::mort_card(w, h, props.len());
+    menu_card(fb, w, h, x, y, rw, rh, "MORTGAGES", 2);
+
+    // cash line under the title
+    text_center_shadow(fb, w, h, x + rw / 2, y + 40,
+        &format!("{} - CASH: {}{}", g.players[p].name, g.language.cur(), g.players[p].cash), 1, rgb(140, 230, 150));
+
+    if props.is_empty() {
+        text_center_shadow(fb, w, h, x + rw / 2, y + 70, "YOU OWN NO PROPERTIES", 2, rgb(160, 170, 195));
+    }
+    for (k, &s) in props.iter().enumerate().take(ig::MORT_MAX_ROWS) {
+        let (rx, ry, rwd, _rhd) = ig::mort_row(k, w, h, props.len());
+        let t = &crate::game::BOARD[s];
+        let is_sel = k == sel_idx;
+        let hov = ihit == IHit::MortRow(k);
+        if is_sel || hov {
+            let bg = if is_sel { rgb(52, 70, 112) } else { rgb(38, 50, 78) };
+            gloss_rect(fb, w, h, rx, ry, rwd, 22, 5, bg, bg, if is_sel { GOLD } else { rgb(120, 150, 200) });
+        }
+        if is_sel {
+            text_shadow(fb, w, h, rx + 4, ry + 7, ">", 1, GOLD);
+        }
+        prop_chip(fb, w, h, rx + 18, ry + 3, s, g.players[p].color, g.mortgaged[s], g.houses[s]);
+        text_shadow(fb, w, h, rx + 40, ry + 7, t.name, 1, rgb(228, 234, 248));
+        // right-aligned value
+        let m = g.mortgaged[s];
+        let mv = t.price as i64 / 2;
+        let line = if m {
+            format!("MORTGAGED - FREE FOR {}{}", g.language.cur(), mv * 11 / 10)
+        } else {
+            format!("VALUE {}{}", g.language.cur(), mv)
+        };
+        let lw = line.len() as i64 * 6;
+        let col = if m { rgb(235, 160, 125) } else { rgb(170, 182, 205) };
+        text_shadow(fb, w, h, rx + rwd - lw - 6, ry + 7, &line, 1, col);
+    }
+    if props.len() > ig::MORT_MAX_ROWS {
+        text_shadow(fb, w, h, x + 18, y + 58 + ig::MORT_MAX_ROWS as i64 * 24,
+            &format!("... AND {} MORE", props.len() - ig::MORT_MAX_ROWS), 1, rgb(140, 152, 175));
+    }
+
+    // MORTGAGE / UNMORTGAGE buttons
+    let sel_ok = sel_idx < props.len();
+    let can_mort = sel_ok && g.can_mortgage(p, props[sel_idx]);
+    let can_unmort = sel_ok && g.can_unmortgage(p, props[sel_idx]);
+    for which in 0..2 {
+        let (bx, by, bw, bh) = ig::mort_btn(which, w, h, props.len());
+        let (enabled, top, bot, brd, label) = if which == 0 {
+            (can_mort, rgb(90, 200, 120), rgb(28, 110, 55), rgb(150, 240, 170), "MORTGAGE")
+        } else {
+            (can_unmort, rgb(90, 150, 255), rgb(30, 70, 190), rgb(160, 200, 255), "UNMORTGAGE")
+        };
+        let hov = match which { 0 => ihit == IHit::MortMort, _ => ihit == IHit::MortUnmort };
+        let (top, bot, brd) = if !enabled {
+            (rgb(58, 66, 84), rgb(34, 40, 54), rgb(90, 100, 120))
+        } else if hov {
+            (mix(top, rgb(255, 255, 255), 0.25), bot, mix(brd, rgb(255, 255, 255), 0.3))
+        } else {
+            (top, bot, brd)
+        };
+        gloss_rect(fb, w, h, bx, by, bw, bh, 10, top, bot, brd);
+        text_center_shadow(fb, w, h, bx + bw / 2, by + (bh - 14) / 2, label, 2, if enabled { rgb(255, 255, 255) } else { rgb(150, 158, 175) });
+    }
+    text_center_shadow(fb, w, h, x + rw / 2, y + rh - 14,
+        "CLICK ROW OR ARROWS - M CLOSES", 1, rgb(130, 145, 175));
+}
+
+/// Trade menu: two property columns (yours / partner's), cash controls for
+/// both sides, partner picker, PROPOSE. In `await` mode the human partner
+/// gets a summary + ACCEPT/REJECT instead.
+pub struct TradeView<'a> {
+    pub your_props: &'a [usize],
+    pub their_props: &'a [usize],
+    pub give: &'a [usize],
+    pub get: &'a [usize],
+    pub cash_out: u32,
+    pub cash_in: u32,
+    pub your_name: &'a str,
+    pub their_name: &'a str,
+    pub your_color: (u8, u8, u8),
+    pub their_color: (u8, u8, u8),
+    pub await_resp: bool,
+    pub cur: &'a str, // currency symbol
+}
+
+pub fn draw_trade_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, tv: &TradeView, ihit: IHit, t: f32) {
+    let rows = tv.your_props.len().max(tv.their_props.len());
+    let (x, y, rw, rh) = ig::trade_card(w, h, rows);
+    menu_card(fb, w, h, x, y, rw, rh, "TRADE", 3);
+
+    if tv.await_resp {
+        // ---- partner answer screen ----
+        text_center_shadow(fb, w, h, x + rw / 2, y + 64,
+            &format!("{} - DO YOU ACCEPT THIS TRADE?", tv.their_name), 2, rgb(245, 246, 252));
+        let mut ly = y + 104;
+        let mut line = |fb: &mut [u32], s: &str, col: u32| {
+            text_center_shadow(fb, w, h, x + rw / 2, ly, s, 1, col);
+            ly += 16;
+        };
+        line(fb, &format!("{} GIVES:  {} + {}{}", tv.your_name,
+            prop_list(tv.your_name, tv.give), tv.cur, tv.cash_out), rgb(170, 220, 180));
+        line(fb, &format!("{} GETS:   {} + {}{}", tv.their_name,
+            prop_list(tv.their_name, tv.get), tv.cur, tv.cash_in), rgb(230, 180, 150));
+        let pulse = 0.5 + 0.5 * (t * 2.4).sin();
+        for which in 0..2 {
+            let (bx, by, bw, bh) = ig::trade_btn(w, h, rows, which);
+            let hov = match which { 0 => ihit == IHit::TradeAccept, _ => ihit == IHit::TradeReject };
+            let (top, bot, brd, label) = if which == 0 {
+                let tt = mix(rgb(70, 190, 95), rgb(110, 225, 130), pulse * 0.6);
+                (if hov { mix(tt, rgb(255,255,255), 0.25) } else { tt }, rgb(20, 110, 55), rgb(200, 255, 210), "ACCEPT  (Y)")
+            } else {
+                (if hov { rgb(235, 110, 100) } else { rgb(190, 75, 70) }, rgb(120, 30, 30), rgb(255, 190, 175), "REJECT  (N)")
+            };
+            gloss_rect(fb, w, h, bx, by, bw, bh, 12, top, bot, brd);
+            text_center_shadow(fb, w, h, bx + bw / 2, by + (bh - 21) / 2, label, 3, rgb(255, 255, 255));
+        }
+        return;
+    }
+
+    // ---- partner picker row ----
+    let (lx, ly2, lw, lh) = ig::trade_tgt(w, h, rows, -1);
+    let hov = ihit == IHit::TradeTgt(-1);
+    gloss_rect(fb, w, h, lx, ly2, lw, lh, 6, if hov { rgb(88,110,158) } else { rgb(40,52,82) }, rgb(20,26,44), rgb(120,150,200));
+    text_center_shadow(fb, w, h, lx + lw / 2, ly2 + 5, "<", 2, rgb(235,240,250));
+    let (rx2, ry2, rw2, rh2) = ig::trade_tgt(w, h, rows, 1);
+    let hov = ihit == IHit::TradeTgt(1);
+    gloss_rect(fb, w, h, rx2, ry2, rw2, rh2, 6, if hov { rgb(88,110,158) } else { rgb(40,52,82) }, rgb(20,26,44), rgb(120,150,200));
+    text_center_shadow(fb, w, h, rx2 + rw2 / 2, ry2 + 5, ">", 2, rgb(235,240,250));
+    // partner name centered between the arrows, with color balls
+    let sub = format!("{}  TRADES WITH  {}", tv.your_name, tv.their_name);
+    text_center_shadow(fb, w, h, x + rw / 2, y + 54, &sub, 1, rgb(190, 200, 220));
+
+    // ---- column headers ----
+    text_shadow(fb, w, h, x + 24, y + 80, "YOU GIVE", 1, rgb(150, 200, 250));
+    text_shadow(fb, w, h, x + 356, y + 80, "YOU GET", 1, rgb(250, 190, 150));
+
+    // ---- property rows ----
+    let draw_col = |fb: &mut [u32], col: usize, props: &[usize], sel: &[usize], owner_col: (u8,u8,u8)| {
+        let vis = props.len().min(ig::TRADE_MAX_ROWS);
+        for i in 0..vis {
+            let s = props[i];
+            let (rx, ry, rwd, _rhd) = ig::trade_row(w, h, rows, col, i);
+            let is_sel = sel.contains(&s);
+            let hov = match (col, ihit) {
+                (0, IHit::TradeChip(false, k)) | (1, IHit::TradeChip(true, k)) => k == i,
+                _ => false,
+            };
+            let bg = if is_sel { rgb(56, 78, 120) } else if hov { rgb(40, 54, 86) } else { rgb(24, 32, 54) };
+            let brd = if is_sel { GOLD } else { rgb(70, 90, 130) };
+            gloss_rect(fb, w, h, rx, ry, rwd, 22, 5, bg, mix(bg, rgb(0,0,0), 0.25), brd);
+            prop_chip(fb, w, h, rx + 6, ry + 3, s, owner_col, g.mortgaged[s], g.houses[s]);
+            let nm: String = crate::game::BOARD[s].name.chars().take(26).collect();
+            text_shadow(fb, w, h, rx + 28, ry + 7, &nm, 1, if is_sel { rgb(255, 240, 190) } else { rgb(220, 228, 245) });
+            let pr = format!("{}{}", tv.cur, crate::game::BOARD[s].price);
+            let pw = pr.len() as i64 * 6;
+            text_shadow(fb, w, h, rx + rwd - pw - 8, ry + 7, &pr, 1, rgb(150, 200, 160));
+        }
+        if props.len() > ig::TRADE_MAX_ROWS {
+            text_shadow(fb, w, h, x + (if col == 0 { 24 } else { 356 }), y + 100 + ig::TRADE_MAX_ROWS as i64 * 26,
+                &format!("... AND {} MORE", props.len() - ig::TRADE_MAX_ROWS), 1, rgb(140, 152, 175));
+        }
+    };
+    draw_col(fb, 0, tv.your_props, tv.give, tv.your_color);
+    draw_col(fb, 1, tv.their_props, tv.get, tv.their_color);
+
+    // ---- cash controls ----
+    let cy = y + 100 + rows.min(ig::TRADE_MAX_ROWS) as i64 * 26 + 10;
+    text_shadow(fb, w, h, x + 24, cy + 5, &format!("YOU ADD:  {}{}", tv.cur, tv.cash_out), 1, rgb(220, 228, 245));
+    text_shadow(fb, w, h, x + 356, cy + 5, &format!("THEY ADD: {}{}", tv.cur, tv.cash_in), 1, rgb(220, 228, 245));
+    for side in 0..2 {
+        for plus in [false, true] {
+            let (bx, by, bw, bh) = ig::trade_cash_btn(w, h, rows, side, plus);
+            let hov = ihit == IHit::TradeCash(side, if plus { 1 } else { -1 });
+            let label = if plus { "+" } else { "-" };
+            gloss_rect(fb, w, h, bx, by, bw, bh, 6,
+                if hov { rgb(88, 110, 158) } else { rgb(40, 52, 82) }, rgb(20, 26, 44), rgb(120, 150, 200));
+            text_center_shadow(fb, w, h, bx + bw / 2, by + 5, label, 2, rgb(235, 240, 250));
+        }
+    }
+
+    // ---- offer summary ----
+    let sum = format!("YOUR OFFER: {}{} + {} PROP(S)    THEIRS: {}{} + {} PROP(S)",
+        tv.cur, tv.cash_out, tv.give.len(), tv.cur, tv.cash_in, tv.get.len());
+    text_center_shadow(fb, w, h, x + rw / 2, cy + 30, &sum, 1, rgb(160, 175, 205));
+
+    // ---- PROPOSE / CANCEL ----
+    let pulse = 0.5 + 0.5 * (t * 2.4).sin();
+    for which in 0..2 {
+        let (bx, by, bw, bh) = ig::trade_btn(w, h, rows, which);
+        let hov = match which { 0 => ihit == IHit::TradePropose, _ => ihit == IHit::TradeCancel };
+        let (top, bot, brd, label) = if which == 0 {
+            let tt = mix(rgb(70, 190, 95), rgb(110, 225, 130), pulse * 0.6);
+            (if hov { mix(tt, rgb(255,255,255), 0.25) } else { tt }, rgb(20, 110, 55), rgb(200, 255, 210), "PROPOSE  (ENTER)")
+        } else {
+            (if hov { rgb(120, 135, 165) } else { rgb(70, 82, 108) }, rgb(34, 40, 58), rgb(140, 155, 185), "CANCEL  (T)")
+        };
+        gloss_rect(fb, w, h, bx, by, bw, bh, 12, top, bot, brd);
+        text_center_shadow(fb, w, h, bx + bw / 2, by + (bh - 14) / 2, label, 2, rgb(255, 255, 255));
+    }
+    text_center_shadow(fb, w, h, x + rw / 2, y + rh - 14,
+        "CLICK PROPERTIES TO SELECT - NO BUILDINGS ON TRADED PROPS", 1, rgb(130, 145, 175));
+}
+
+fn prop_list(who: &str, props: &[usize]) -> String {
+    if props.is_empty() { return "NOTHING".to_string(); }
+    let _ = who;
+    props.iter().map(|&s| crate::game::BOARD[s].name).collect::<Vec<_>>().join(", ")
+}
+
+/// Draw floating player markers above the pawns, projected from 3D.
+/// `moving` = Some((player, x, z, hop)) keeps the marker glued to a walking token.
+pub fn draw_board_labels(fb: &mut [u32], w: usize, h: usize, g: &Game, cam: &crate::render::Camera,
+                         moving: Option<(usize, f32, f32, f32)>) {
     for (pi, p) in g.players.iter().enumerate() {
         if !p.alive { continue; }
-        let (x0, z0, x1, z1) = crate::scene::tile_world(p.pos);
-        let (ox, oz) = offsets[pi];
-        let cx = (x0 + x1) * 0.5 + ox;
-        let cz = (z0 + z1) * 0.5 + oz;
+        let (cx, cz) = match moving {
+            Some((mp, x, z, _)) if mp == pi => (x, z),
+            _ => crate::scene::token_anchor(pi, p.pos),
+        };
         if let Some((sx, sy, _)) = crate::render::project([cx, 0.85, cz], cam, w, h) {
             let label = format!("P{}", pi + 1);
             let tw = font::text_width(&label, 1) as f32;
@@ -211,23 +1188,543 @@ pub fn draw_board_labels(fb: &mut [u32], w: usize, h: usize, g: &Game, cam: &cra
     }
 }
 
-pub fn draw_game_over(fb: &mut [u32], w: usize, h: usize, g: &Game) {
-    let bw = 560; let bh = 180;
-    let bx = (w / 2 - bw / 2) as i64;
-    let by = (h / 2 - bh / 2) as i64;
-    // dither-dim so the board stays visible
+pub fn draw_game_over(fb: &mut [u32], w: usize, h: usize, g: &Game, ihit: IHit) {
     dim_screen(fb, w, h, 2, rgb(4, 4, 8));
-    panel(fb, w, h, bx, by, bw as i64, bh as i64);
+    let (x, y, rw, rh) = ig::go_card(w, h);
+    menu_card(fb, w, h, x, y, rw, rh, "GAME OVER", 3);
+
+    let cx = x + rw / 2;
     match g.winner {
         Some(win) => {
             let c = g.players[win].color;
-            font::draw_text_center(fb, w, h, (w / 2) as u32, (by + 30) as u32,
-                &format!("{} WINS!", g.players[win].name), 5, rgb(c.0, c.1, c.2));
+            text_center_shadow(fb, w, h, cx, y + 66, &format!("{} WINS!", g.players[win].name), 4, rgb(c.0, c.1, c.2));
+            text_center_shadow(fb, w, h, cx, y + 112,
+                &format!("TURNS: {}   NET WORTH: {}{}", g.turn_no, g.language.cur(), g.net_worth(win)), 2, rgb(200, 210, 230));
         }
         None => {
-            font::draw_text_center(fb, w, h, (w / 2) as u32, (by + 30) as u32, "NO WINNER", 5, rgb(200, 200, 210));
+            text_center_shadow(fb, w, h, cx, y + 66, "NO WINNER", 4, rgb(200, 200, 210));
+            text_center_shadow(fb, w, h, cx, y + 112, &format!("TURNS: {}", g.turn_no), 2, rgb(200, 210, 230));
         }
     }
-    font::draw_text_center(fb, w, h, (w / 2) as u32, (by + 90) as u32, "PRESS N FOR A NEW GAME", 2, rgb(220, 220, 235));
-    font::draw_text_center(fb, w, h, (w / 2) as u32, (by + 120) as u32, "PRESS ESC TO QUIT", 2, rgb(150, 160, 180));
+
+    for which in 0..2 {
+        let (bx, by, bw, bh) = ig::go_btn(which, w, h);
+        let hov = match which { 0 => ihit == IHit::GoNew, _ => ihit == IHit::GoMenu };
+        let (top, bot, brd, label) = if which == 0 {
+            (rgb(90, 200, 120), rgb(28, 110, 55), rgb(150, 240, 170), "NEW GAME  (N)")
+        } else {
+            (rgb(90, 150, 255), rgb(30, 70, 190), rgb(160, 200, 255), "MAIN MENU")
+        };
+        let (top, bot, brd) = if hov {
+            (mix(top, rgb(255, 255, 255), 0.25), bot, mix(brd, rgb(255, 255, 255), 0.3))
+        } else { (top, bot, brd) };
+        gloss_rect(fb, w, h, bx, by, bw, bh, 12, top, bot, brd);
+        text_center_shadow(fb, w, h, bx + bw / 2, by + (bh - 14) / 2, label, 2, rgb(255, 255, 255));
+    }
+    text_center_shadow(fb, w, h, cx, y + rh - 16, "ESC QUITS THE GAME", 1, rgb(130, 145, 175));
+}
+
+// ================= network: menu / lobby panel / join popup =================
+
+fn nr(mx: i64, my: i64, x: i64, y: i64, rw: i64, rh: i64) -> bool {
+    mx >= x && mx < x + rw && my >= y && my < y + rh
+}
+
+/// Everything the network menu draws; mirrors the client state in main.rs.
+pub struct NetMenuView<'a> {
+    pub addr: &'a str,
+    pub port: &'a str,
+    pub name: &'a str,
+    pub game: &'a str,
+    pub focus: Option<usize>,
+    pub status: &'a str,
+    pub status_err: bool,
+    pub connecting: bool,
+    pub connected: bool,
+    pub games: &'a [GameInfo],
+    pub hover: NetHit,
+}
+
+pub struct NetRects {
+    pub card: (i64, i64, i64, i64),
+    pub fields: [(i64, i64, i64, i64); 4],
+    pub rows: [(i64, i64, i64, i64); 4],
+    pub connect: (i64, i64, i64, i64),
+    pub host: (i64, i64, i64, i64),
+    pub join: (i64, i64, i64, i64),
+    pub back: (i64, i64, i64, i64),
+}
+
+pub fn net_menu_rects(w: usize, h: usize) -> NetRects {
+    let cw = 700;
+    let ch = 560;
+    let x = (w as i64 - cw) / 2;
+    let y = (h as i64 - ch) / 2 - 10;
+    let mut rows = [(0i64, 0i64, 0i64, 0i64); 4];
+    for (i, row) in rows.iter_mut().enumerate() {
+        *row = (x + 30, y + 288 + i as i64 * 42, 640, 36);
+    }
+    NetRects {
+        card: (x, y, cw, ch),
+        fields: [
+            (x + 30, y + 104, 640, 42),  // 0 server
+            (x + 30, y + 184, 140, 42),  // 1 port
+            (x + 190, y + 184, 250, 42), // 2 name
+            (x + 460, y + 184, 210, 42), // 3 game name
+        ],
+        rows,
+        connect: (x + 30, y + 462, 150, 50),
+        host: (x + 192, y + 462, 220, 50),
+        join: (x + 424, y + 462, 166, 50),
+        back: (x + 602, y + 462, 68, 50),
+    }
+}
+
+pub fn net_menu_hit(mx: i64, my: i64, w: usize, h: usize) -> NetHit {
+    let r = net_menu_rects(w, h);
+    for (i, (x, y, rw, rh)) in r.fields.iter().enumerate() {
+        if nr(mx, my, *x, *y, *rw, *rh) { return NetHit::Field(i); }
+    }
+    for (i, (x, y, rw, rh)) in r.rows.iter().enumerate() {
+        if nr(mx, my, *x, *y, *rw, *rh) { return NetHit::Game(i); }
+    }
+    let (x, y, rw, rh) = r.connect;
+    if nr(mx, my, x, y, rw, rh) { return NetHit::Connect; }
+    let (x, y, rw, rh) = r.host;
+    if nr(mx, my, x, y, rw, rh) { return NetHit::Host; }
+    let (x, y, rw, rh) = r.join;
+    if nr(mx, my, x, y, rw, rh) { return NetHit::Join; }
+    let (x, y, rw, rh) = r.back;
+    if nr(mx, my, x, y, rw, rh) { return NetHit::Back; }
+    NetHit::None
+}
+
+fn draw_field(fb: &mut [u32], w: usize, h: usize, r: (i64, i64, i64, i64), label: &str,
+              value: &str, placeholder: &str, focused: bool, hov: bool, t: f32) {
+    let (x, y, rw, rh) = r;
+    text_shadow(fb, w, h, x, y - 22, label, 1, rgb(150, 170, 205));
+    let brd = if focused { GOLD } else if hov { rgb(130, 160, 210) } else { rgb(70, 90, 130) };
+    gloss_rect(fb, w, h, x, y, rw, rh, 8, rgb(13, 18, 34), rgb(8, 12, 24), brd);
+    let (txt, dim) = if value.is_empty() { (placeholder, true) } else { (value, false) };
+    text_shadow(fb, w, h, x + 10, y + (rh - 14) / 2, txt, 2,
+        if dim { rgb(88, 100, 126) } else { rgb(235, 240, 250) });
+    if focused && (t as i64 * 2) % 2 == 0 {
+        let cx = x + 10 + value.len() as i64 * 12;
+        fill_rect(fb, w, h, cx, y + 9, 2, rh - 18, GOLD);
+    }
+}
+
+fn btn(fb: &mut [u32], w: usize, h: usize, r: (i64, i64, i64, i64), label: &str,
+       disabled: bool, green: bool, hov: bool, t: f32) {
+    let (x, y, rw, rh) = r;
+    let pulse = 0.5 + 0.5 * (t * 2.4).sin();
+    let (top, bot, brd, txt) = if disabled {
+        (rgb(52, 60, 80), rgb(36, 42, 60), rgb(80, 90, 112), rgb(130, 140, 160))
+    } else if green {
+        let tt = mix(rgb(70, 190, 95), rgb(110, 225, 130), pulse * 0.6);
+        (if hov { mix(tt, rgb(255, 255, 255), 0.25) } else { tt }, rgb(20, 110, 55), rgb(200, 255, 210), rgb(255, 255, 255))
+    } else if hov {
+        (rgb(88, 110, 158), rgb(38, 50, 80), rgb(160, 190, 240), rgb(240, 244, 252))
+    } else {
+        (rgb(46, 58, 88), rgb(22, 28, 46), rgb(70, 90, 130), rgb(190, 200, 218))
+    };
+    gloss_rect(fb, w, h, x, y, rw, rh, 10, top, bot, brd);
+    let sc = if label.len() > 12 { 1 } else { 2 };
+    text_center_shadow(fb, w, h, x + rw / 2, y + (rh - 7 * sc as i64) / 2, label, sc, txt);
+}
+
+pub fn draw_net_menu(fb: &mut [u32], w: usize, h: usize, v: &NetMenuView, t: f32) {
+    dim_screen(fb, w, h, 4, rgb(6, 9, 18));
+    let r = net_menu_rects(w, h);
+    menu_card(fb, w, h, r.card.0, r.card.1, r.card.2, r.card.3, "NETWORK", 3);
+    text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 62,
+        "PLAY MONOPOLY OVER THE INTERNET", 1, rgb(150, 165, 200));
+    let hovf = |i: usize| v.hover == NetHit::Field(i);
+    draw_field(fb, w, h, r.fields[0], "SERVER  (IP OR URL)", v.addr, "e.g. 192.168.1.50  OR  play.example.com", v.focus == Some(0), hovf(0), t);
+    draw_field(fb, w, h, r.fields[1], "PORT", v.port, "7777", v.focus == Some(1), hovf(1), t);
+    draw_field(fb, w, h, r.fields[2], "YOUR NAME", v.name, "Player-name", v.focus == Some(2), hovf(2), t);
+    draw_field(fb, w, h, r.fields[3], "GAME NAME", v.game, "My Game", v.focus == Some(3), hovf(3), t);
+    text_shadow(fb, w, h, r.fields[1].0 + 2, r.fields[1].1 + r.fields[1].3 + 6,
+        "PORT MUST MATCH THE SERVER (DEFAULT: 7777)", 1, rgb(110, 124, 150));
+
+    // hosted games list - click a row to join that game
+    let list_top = r.rows[0].1 - 22;
+    text_shadow(fb, w, h, r.fields[0].0, list_top, "GAMES ON THIS SERVER", 1, rgb(150, 170, 205));
+    for i in 0..4 {
+        let (rx, ry, rw, rh) = r.rows[i];
+        match v.games.get(i) {
+            Some(g) => {
+                let hov = v.hover == NetHit::Game(i) && !g.started;
+                let (top, bot, brd) = if g.started {
+                    (rgb(28, 32, 46), rgb(20, 24, 36), rgb(58, 66, 88))
+                } else if hov {
+                    (mix(rgb(46, 58, 88), rgb(255, 255, 255), 0.22), rgb(26, 34, 56), GOLD)
+                } else {
+                    (rgb(24, 32, 54), rgb(16, 22, 40), rgb(70, 90, 130))
+                };
+                gloss_rect(fb, w, h, rx, ry, rw, rh, 8, top, bot, brd);
+                let ncol = if g.started { rgb(140, 148, 166) } else { rgb(235, 240, 250) };
+                let nm: String = g.name.chars().take(16).collect();
+                text_shadow(fb, w, h, rx + 12, ry + (rh - 14) / 2, &nm, 2, ncol);
+                let host: String = g.host.as_deref().unwrap_or("?").chars().take(9).collect();
+                let info = format!("{}/{}   HOST: {}", g.players, g.max_players, host.to_uppercase());
+                text_shadow(fb, w, h, rx + rw - 330, ry + (rh - 7) / 2, &info, 1, rgb(150, 165, 195));
+                let st = if g.started { "IN GAME" } else { "CLICK TO JOIN" };
+                let stc = if g.started { rgb(130, 138, 158) } else if hov { GOLD } else { rgb(140, 220, 160) };
+                text_shadow(fb, w, h, rx + rw - 130, ry + (rh - 7) / 2, st, 1, stc);
+            }
+            None => {}
+        }
+    }
+    if v.games.is_empty() {
+        let msg = if v.connected {
+            "NO GAMES HOSTED YET - NAME ONE AND CLICK HOST GAME"
+        } else {
+            "CONNECT TO A SERVER TO SEE THE GAMES IT HOSTS"
+        };
+        text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.rows[1].1 + 6, msg, 1, rgb(120, 134, 160));
+    }
+
+    let conn_dis = v.connecting;
+    btn(fb, w, h, r.connect, "CONNECT", conn_dis, false, v.hover == NetHit::Connect, t);
+    let disabled = v.connecting || !v.connected;
+    btn(fb, w, h, r.host, "HOST GAME", disabled || v.game.trim().is_empty(), true, v.hover == NetHit::Host && !disabled, t);
+    btn(fb, w, h, r.join, "JOIN GAME", disabled || v.game.trim().is_empty(), false, v.hover == NetHit::Join && !disabled, t);
+    btn(fb, w, h, r.back, "BACK", false, false, v.hover == NetHit::Back, t);
+    let scol = if v.status_err { rgb(250, 130, 120) } else { rgb(170, 220, 180) };
+    text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 528, v.status, 1, scol);
+    text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 550,
+        "CLICK A FIELD, THEN TYPE - CTRL+V PASTES.   HOST: NAME YOUR GAME.   JOIN: CLICK IT IN THE LIST.",
+        1, rgb(120, 134, 160));
+}
+
+/// Lobby/status panel view; mirrors the client state in main.rs.
+pub struct NetPanelView<'a> {
+    pub room: &'a str,
+    pub seat: usize,
+    pub host_seat: usize,
+    pub host: bool,
+    pub started: bool,
+    pub max_players: usize,
+    pub net_active: bool,
+    pub status: &'a str,
+    pub status_err: bool,
+    pub lobby: &'a [Option<String>],
+    /// Per-seat ready flags from the server (parallel to lobby seats).
+    pub ready: &'a [bool],
+}
+
+pub fn lobby_humans(lobby: &[Option<String>]) -> usize {
+    lobby.iter().filter(|s| s.is_some()).count()
+}
+
+pub fn net_panel_card(w: usize, h: usize) -> (i64, i64, i64, i64) {
+    let cw = 600;
+    let ch = 530;
+    ((w as i64 - cw) / 2, (h as i64 - ch) / 2 - 10, cw, ch)
+}
+
+/// The 2/3/4 player-count pills shown to the host before the game starts.
+pub fn players_pill_rects(w: usize, h: usize) -> Vec<(usize, i64, i64, i64, i64)> {
+    let (x, y, rw, _) = net_panel_card(w, h);
+    (2..=4).map(|n| (n, x + rw / 2 - 150 + (n - 2) as i64 * 104, y + 316, 90, 36)).collect()
+}
+
+/// Button list shared by draw and hit test: (action, rect, enabled).
+pub fn panel_btn_layout(host: bool, started: bool, net_active: bool,
+                        w: usize, h: usize) -> Vec<(NetPanelAction, i64, i64, i64, i64, bool)> {
+    let (x, y, rw, _) = net_panel_card(w, h);
+    let mut v: Vec<(NetPanelAction, i64, i64, i64, i64, bool)> = Vec::new();
+    if host && !started {
+        for (n, px, py, pw, ph) in players_pill_rects(w, h) {
+            v.push((NetPanelAction::Players(n), px, py, pw, ph, true));
+        }
+    }
+    let (bx, by, bw, bh) = (x + rw / 2 - 150, y + 372, 300, 56);
+    if !started {
+        if host {
+            // START waits until every player is ready; START WITH AI is the
+            // separate, opt-in "play against the computer" button
+            v.push((NetPanelAction::Start, x + rw / 2 - 215, by, 200, bh, true));
+            v.push((NetPanelAction::StartNow, x + rw / 2 + 15, by, 200, bh, true));
+        } else {
+            // joiners signal ready / not ready; the host controls the start
+            v.push((NetPanelAction::Ready(true), x + rw / 2 - 100, by, 200, bh, true));
+        }
+    } else if !net_active {
+        v.push((NetPanelAction::Enter, bx, by, bw, bh, true));
+    } else if host {
+        v.push((NetPanelAction::Restart, bx, by, bw, bh, true));
+    }
+    v.push((NetPanelAction::Close, x + 40, y + 456, 170, 42, true));
+    v.push((NetPanelAction::Disc, x + rw - 210, y + 456, 170, 42, true));
+    v
+}
+
+pub fn net_panel_hit(mx: i64, my: i64, v: &NetPanelView, w: usize, h: usize) -> Option<NetPanelAction> {
+    for (a, x, y, rw, rh, en) in panel_btn_layout(v.host, v.started, v.net_active, w, h) {
+        if en && nr(mx, my, x, y, rw, rh) { return Some(a); }
+    }
+    None
+}
+
+pub fn draw_net_panel(fb: &mut [u32], w: usize, h: usize, v: &NetPanelView,
+                      hov: Option<NetPanelAction>, t: f32) {
+    dim_screen(fb, w, h, 3, rgb(6, 9, 18));
+    let (x, y, rw, rh) = net_panel_card(w, h);
+    menu_card(fb, w, h, x, y, rw, rh, &format!("GAME: {}", v.room), 2);
+    let scol = if v.status_err { rgb(250, 130, 120) } else { rgb(170, 220, 180) };
+    text_center_shadow(fb, w, h, x + rw / 2, y + 66, v.status, 1, scol);
+    if v.host && !v.started {
+        text_center_shadow(fb, w, h, x + rw / 2, y + 82, "YOU ARE THE HOST - START BEGINS WHEN ALL PLAYERS ARE READY",
+            1, GOLD);
+    }
+
+    // seats
+    for i in 0..4 {
+        let sy = y + 92 + i as i64 * 54;
+        let (sx, sw, sh) = (x + 28, rw - 56, 46);
+        let name = v.lobby.get(i).and_then(|s| s.as_ref());
+        let bg = if i == v.seat { rgb(40, 56, 92) } else { rgb(24, 32, 54) };
+        let brd = if i == v.seat { GOLD } else { rgb(70, 90, 130) };
+        gloss_rect(fb, w, h, sx, sy, sw, sh, 8, bg, mix(bg, rgb(0, 0, 0), 0.3), brd);
+        let c = PLAYER_COLORS[i];
+        gloss_rect(fb, w, h, sx + 8, sy + 7, 32, 32, 8,
+            rgb(c.0, c.1, c.2), mix(rgb(c.0, c.1, c.2), rgb(0, 0, 0), 0.45), rgb(255, 255, 255));
+        match name {
+            Some(nm) => {
+                text_shadow(fb, w, h, sx + 52, sy + 9, nm, 2, rgb(235, 240, 250));
+                let mut tx = sx + 52 + nm.len() as i64 * 12 + 12;
+                if i == v.host_seat {
+                    text_shadow(fb, w, h, tx, sy + 15, "HOST", 1, GOLD);
+                    tx += 40;
+                }
+                if i == v.seat {
+                    text_shadow(fb, w, h, tx, sy + 15, "(YOU)", 1, rgb(140, 240, 170));
+                }
+                // ready badge on the right edge of the seat row
+                if !v.started {
+                    let rd = v.ready.get(i).copied().unwrap_or(false);
+                    let (lbl, col) = if rd { ("READY", rgb(140, 240, 170)) } else { ("WAITING", rgb(150, 160, 185)) };
+                    text_shadow(fb, w, h, sx + sw - 74, sy + 16, lbl, 1, col);
+                }
+            }
+            None => {
+                text_shadow(fb, w, h, sx + 52, sy + 16, "EMPTY   -   WAITING FOR A PLAYER", 1, rgb(120, 132, 158));
+            }
+        }
+    }
+
+    // host: player-count selector
+    let pulse = 0.5 + 0.5 * (t * 2.4).sin();
+    if v.host && !v.started {
+        text_shadow(fb, w, h, x + rw / 2 - 250, y + 327, "PLAYERS", 1, rgb(150, 170, 205));
+        for (n, px, py, pw, ph) in players_pill_rects(w, h) {
+            let sel = n == v.max_players;
+            let hovb = hov == Some(NetPanelAction::Players(n));
+            let (top, bot, brd, txt) = if sel {
+                (mix(rgb(70, 190, 95), rgb(110, 225, 130), pulse * 0.6), rgb(20, 110, 55), rgb(200, 255, 210), rgb(255, 255, 255))
+            } else if hovb {
+                (rgb(88, 110, 158), rgb(38, 50, 80), rgb(160, 190, 240), rgb(240, 244, 252))
+            } else {
+                (rgb(46, 58, 88), rgb(22, 28, 46), rgb(70, 90, 130), rgb(190, 200, 218))
+            };
+            gloss_rect(fb, w, h, px, py, pw, ph, 8, top, bot, brd);
+            let label = n.to_string();
+            text_center_shadow(fb, w, h, px + pw / 2, py + (ph - 14) / 2, &label, 2, txt);
+        }
+    }
+
+    // buttons
+    for (a, bx, by, bw, bh, en) in panel_btn_layout(v.host, v.started, v.net_active, w, h) {
+        let hovb = hov == Some(a) && en;
+        let (top, bot, brd, label, txt) = match a {
+            NetPanelAction::Players(_) => continue,
+            NetPanelAction::Start => {
+                // once the host pressed START the button cancels the start
+                let host_wants = v.ready.get(v.host_seat).copied().unwrap_or(false);
+                let (top, bot, brd, lbl) = if host_wants {
+                    (if hovb { rgb(240, 170, 90) } else { rgb(205, 130, 55) },
+                     rgb(120, 66, 20), rgb(240, 190, 130), "CANCEL START")
+                } else if hovb {
+                    (rgb(120, 230, 140), rgb(35, 130, 70), rgb(200, 255, 210), "START GAME")
+                } else {
+                    (mix(rgb(70, 190, 95), rgb(110, 225, 130), pulse * 0.6), rgb(20, 110, 55), rgb(200, 255, 210), "START GAME")
+                };
+                (top, bot, brd, lbl, rgb(255, 255, 255))
+            }
+            NetPanelAction::StartNow => {
+                if hovb {
+                    (rgb(150, 165, 200), rgb(84, 98, 130), rgb(200, 212, 240), "START WITH AI", rgb(255, 255, 255))
+                } else {
+                    (rgb(110, 124, 158), rgb(58, 68, 94), rgb(160, 175, 205), "START WITH AI", rgb(240, 244, 252))
+                }
+            }
+            NetPanelAction::Ready(true) => {
+                // the button flips MY state: green while I still have to
+                // become ready, grey once I am (click = stand down)
+                let mine = v.ready.get(v.seat).copied().unwrap_or(false);
+                let (top, bot, brd, lbl) = if !mine {
+                    if hovb {
+                        (rgb(120, 230, 140), rgb(35, 130, 70), rgb(200, 255, 210), "I AM READY")
+                    } else {
+                        (mix(rgb(70, 190, 95), rgb(110, 225, 130), pulse * 0.6), rgb(20, 110, 55), rgb(200, 255, 210), "I AM READY")
+                    }
+                } else if hovb {
+                    (rgb(150, 160, 185), rgb(84, 92, 112), rgb(200, 208, 228), "NOT READY")
+                } else {
+                    (rgb(110, 120, 145), rgb(58, 64, 84), rgb(160, 170, 195), "NOT READY")
+                };
+                (top, bot, brd, lbl, rgb(255, 255, 255))
+            }
+            NetPanelAction::Ready(false) => continue,
+            NetPanelAction::Enter => {
+                if hovb {
+                    (rgb(120, 230, 140), rgb(35, 130, 70), rgb(200, 255, 210), "ENTER GAME", rgb(255, 255, 255))
+                } else {
+                    (mix(rgb(70, 190, 95), rgb(110, 225, 130), pulse * 0.6), rgb(20, 110, 55), rgb(200, 255, 210), "ENTER GAME", rgb(255, 255, 255))
+                }
+            }
+            NetPanelAction::Restart => {
+                if hovb { (rgb(240, 160, 80), rgb(150, 80, 25), rgb(255, 210, 150), "BACK TO LOBBY", rgb(255, 255, 255)) }
+                else { (rgb(200, 125, 50), rgb(120, 62, 18), rgb(235, 180, 120), "BACK TO LOBBY", rgb(255, 255, 255)) }
+            }
+            NetPanelAction::Close => {
+                if hovb { (rgb(120, 135, 165), rgb(70, 82, 108), rgb(170, 185, 215), "CLOSE", rgb(255, 255, 255)) }
+                else { (rgb(88, 100, 128), rgb(52, 60, 84), rgb(130, 145, 175), "CLOSE", rgb(235, 240, 250)) }
+            }
+            NetPanelAction::Disc => {
+                if hovb { (rgb(235, 110, 100), rgb(140, 45, 40), rgb(255, 190, 175), "DISCONNECT", rgb(255, 255, 255)) }
+                else { (rgb(190, 75, 70), rgb(120, 30, 30), rgb(235, 150, 140), "DISCONNECT", rgb(255, 255, 255)) }
+            }
+        };
+        gloss_rect(fb, w, h, bx, by, bw, bh, 10, top, bot, brd);
+        let sc = if label.len() > 13 { 1 } else { 2 };
+        text_center_shadow(fb, w, h, bx + bw / 2, by + (bh - 7 * sc as i64) / 2, label, sc, txt);
+    }
+    text_center_shadow(fb, w, h, x + rw / 2, y + rh - 14,
+        "START BEGINS WHEN ALL PLAYERS ARE READY  -  START WITH AI FILLS THE REST",
+        1, rgb(120, 134, 160));
+}
+
+/// Shoutbox geometry: a small chat box pinned to the bottom-left, clear of
+/// the prompt pill (top centre) and the log panel (right).
+pub fn shoutbox_rect(w: usize, h: usize) -> (i64, i64, i64, i64) {
+    (12, h as i64 - 176, 348, 164)
+}
+
+pub fn in_shoutbox(mx: i64, my: i64, w: usize, h: usize) -> bool {
+    let (x, y, bw, bh) = shoutbox_rect(w, h);
+    nr(mx, my, x, y, bw, bh)
+}
+
+/// Draw the shoutbox: last messages plus the input line. `focus` shows the
+/// blinking cursor and the "> " prompt in green.
+pub fn draw_shoutbox(fb: &mut [u32], w: usize, h: usize, msgs: &[(String, String)],
+                     input: &str, focus: bool, t: f32) {
+    let (x, y, bw, bh) = shoutbox_rect(w, h);
+    let pulse = 0.5 + 0.5 * (t * 2.0).sin();
+    let bg = if focus { mix(rgb(12, 18, 34), rgb(16, 34, 26), pulse * 0.5) } else { rgb(10, 14, 26) };
+    gloss_rect(fb, w, h, x, y, bw, bh, 10, bg, mix(bg, rgb(0, 0, 0), 0.35),
+        if focus { rgb(120, 220, 150) } else { rgb(70, 90, 130) });
+    text_shadow(fb, w, h, x + 10, y + 7, "SHOUTBOX", 1, GOLD);
+    text_shadow(fb, w, h, x + bw - 64, y + 7, "C: HIDE", 1, rgb(120, 134, 160));
+    // last seven messages, newest at the bottom
+    let max_chars = ((bw - 20) / 6).max(8) as usize;
+    let start = msgs.len().saturating_sub(7);
+    for (i, (nm, msg)) in msgs[start..].iter().enumerate() {
+        let mut line = format!("{}: {}", nm, msg);
+        if line.chars().count() > max_chars {
+            let cut: String = line.chars().take(max_chars - 1).collect();
+            line = format!("{}...", cut);
+        }
+        let ly = y + 22 + i as i64 * 13;
+        let colon = line.find(':').map_or(0, |p| p + 1);
+        let (npart, mpart) = line.split_at(colon.min(line.chars().count()));
+        text_shadow(fb, w, h, x + 10, ly, npart, 1, rgb(240, 205, 120));
+        text_shadow(fb, w, h, x + 10 + npart.chars().count() as i64 * 6, ly, mpart, 1, rgb(225, 232, 245));
+    }
+    // input line
+    let iy = y + bh - 20;
+    let cursor = if focus && (t * 2.0).sin() > 0.0 { "_" } else { " " };
+    let mut input = input.to_string();
+    if input.chars().count() > max_chars.saturating_sub(2) {
+        let keep: String = input.chars().rev().take(max_chars.saturating_sub(2)).collect();
+        input = keep.chars().rev().collect();
+    }
+    text_shadow(fb, w, h, x + 10, iy, &format!("> {}{}", input, cursor), 1,
+        if focus { rgb(160, 245, 185) } else { rgb(120, 134, 160) });
+}
+
+/// Small "network waiting" status strip drawn at the top of the screen while
+/// a LOCAL game runs in the background of a connected lobby.
+pub fn draw_net_strip(fb: &mut [u32], w: usize, h: usize, line: &str, t: f32) {
+    let tw = line.len() as i64 * 6 + 40;
+    // top-LEFT, just under the prompt pill row (which ends at y=48)
+    let x = 12;
+    let y = 54;
+    let pulse = 0.5 + 0.5 * (t * 2.0).sin();
+    let bg = mix(rgb(14, 20, 38), rgb(24, 58, 42), pulse * 0.5);
+    gloss_rect(fb, w, h, x, y, tw, 26, 8, bg, rgb(8, 12, 24), rgb(110, 190, 140));
+    text_center_shadow(fb, w, h, x + tw / 2, y + 9, line, 1, rgb(200, 240, 210));
+}
+
+/// "players are ready" popup; shown over the menu or a local game.
+pub struct NetPopupView<'a> {
+    pub title: &'a str,
+    pub line1: &'a str,
+    pub line2: &'a str,
+    /// false = passive notice: no buttons, click / any key dismisses it.
+    pub buttons: bool,
+    pub btn0: &'a str,
+    pub btn1: &'a str,
+}
+
+pub fn net_popup_card(w: usize, h: usize) -> (i64, i64, i64, i64) {
+    let cw = 620;
+    let ch = 250;
+    ((w as i64 - cw) / 2, (h as i64 - ch) / 2 - 10, cw, ch)
+}
+
+pub fn popup_btn(which: usize, w: usize, h: usize) -> (i64, i64, i64, i64) {
+    let (x, y, _, _) = net_popup_card(w, h);
+    if which == 0 { (x + 46, y + 158, 300, 54) } else { (x + 372, y + 158, 200, 54) }
+}
+
+pub fn net_popup_hit(mx: i64, my: i64, w: usize, h: usize) -> Option<NetPopupAction> {
+    let (x, y, rw, rh) = popup_btn(0, w, h);
+    if nr(mx, my, x, y, rw, rh) { return Some(NetPopupAction::Join); }
+    let (x, y, rw, rh) = popup_btn(1, w, h);
+    if nr(mx, my, x, y, rw, rh) { return Some(NetPopupAction::Later); }
+    None
+}
+
+pub fn draw_net_popup(fb: &mut [u32], w: usize, h: usize, v: &NetPopupView,
+                      hov: Option<NetPopupAction>, t: f32) {
+    dim_screen(fb, w, h, 5, rgb(4, 6, 14));
+    let (x, y, rw, rh) = net_popup_card(w, h);
+    menu_card(fb, w, h, x, y, rw, rh, v.title, 2);
+    text_center_shadow(fb, w, h, x + rw / 2, y + 74, v.line1, 2, rgb(245, 246, 252));
+    text_center_shadow(fb, w, h, x + rw / 2, y + 106, v.line2, 1, rgb(170, 200, 235));
+    let pulse = 0.5 + 0.5 * (t * 2.6).sin();
+    if v.buttons {
+        let (bx, by, bw, bh) = popup_btn(0, w, h);
+        let jh = hov == Some(NetPopupAction::Join);
+        let tt = mix(rgb(70, 190, 95), rgb(110, 225, 130), pulse * 0.6);
+        gloss_rect(fb, w, h, bx, by, bw, bh, 12,
+            if jh { mix(tt, rgb(255, 255, 255), 0.25) } else { tt }, rgb(20, 110, 55), rgb(200, 255, 210));
+        let sc = if v.btn0.len() > 20 { 1 } else { 2 };
+        text_center_shadow(fb, w, h, bx + bw / 2, by + (bh - 7 * sc as i64) / 2, v.btn0, sc, rgb(255, 255, 255));
+        let (bx, by, bw, bh) = popup_btn(1, w, h);
+        let lh = hov == Some(NetPopupAction::Later);
+        gloss_rect(fb, w, h, bx, by, bw, bh, 12,
+            if lh { rgb(120, 135, 165) } else { rgb(70, 82, 108) }, rgb(34, 40, 58), rgb(140, 155, 185));
+        let sc = if v.btn1.len() > 20 { 1 } else { 2 };
+        text_center_shadow(fb, w, h, bx + bw / 2, by + (bh - 7 * sc as i64) / 2, v.btn1, sc, rgb(235, 240, 250));
+        text_center_shadow(fb, w, h, x + rw / 2, y + rh - 14,
+            "Y / N ANSWER   -   CLICK ANYWHERE ELSE TO DISMISS", 1, rgb(130, 145, 175));
+    } else {
+        text_center_shadow(fb, w, h, x + rw / 2, y + rh - 30,
+            "CLICK OR PRESS ANY KEY TO CONTINUE", 1, rgb(130, 145, 175));
+    }
 }
