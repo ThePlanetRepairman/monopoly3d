@@ -58,9 +58,18 @@ pub enum C2S {
     StartNow,
     /// Host only: clear a finished game back to the lobby.
     Restart,
-    /// A game action. `a` is one of: roll | jail | buy | pass | build.
-    /// `space` is only used by "build".
+    /// A game action. `a` is one of: roll | jail | buy | pass | build |
+    /// mortgage | unmortgage. `space` is used by build / mortgage /
+    /// unmortgage.
     Act { a: String, space: Option<usize> },
+    /// A trade proposal to another seat. The server validates the offer with
+    /// the same rules as the local game, holds it until the target answers
+    /// (AI seats answer instantly) and then applies or drops it.
+    TradePropose { to: usize, give: Vec<usize>, get: Vec<usize>, cash_out: u32, cash_in: u32 },
+    /// The seated target of a pending offer answers it.
+    TradeResp { ok: bool },
+    /// The proposer withdraws their pending offer before it is answered.
+    TradeCancel,
     /// Ask the server for the list of games it currently hosts.
     List,
     /// Shoutbox message. Seated players chat under their seat name (the
@@ -90,6 +99,13 @@ pub enum S2C {
     Rooms { games: Vec<GameInfo> },
     /// A shoutbox message from another player.
     Chat { name: String, msg: String },
+    /// An incoming trade offer, unicast to the target seat only.
+    TradeOffer { from: usize, give: Vec<usize>, get: Vec<usize>, cash_out: u32, cash_in: u32 },
+    /// How a pending offer ended, or a withdrawal notice. Sent to the
+    /// proposer when the offer is answered, and to both sides when the
+    /// proposer withdraws (`m` = "WITHDRAWN") or leaves (`m` = "PLAYER
+    /// LEFT") so the target's offer popup can close.
+    TradeResult { ok: bool, m: String, from: usize },
     State { game: Game },
     Err { m: String },
     Pong,

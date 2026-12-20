@@ -8,7 +8,7 @@ mod render;
 mod scene;
 mod ui;
 
-use game::{Game, Kind, Language, Phase};
+use game::{BOARD, Game, Kind, Language, Phase};
 use minifb::{Key, KeyRepeat, MouseMode, Window, WindowOptions};
 use render::{Camera, Scene};
 use ui::IHit;
@@ -205,12 +205,66 @@ fn trade_cycle_target(app: &mut App, dir: i32) {
     app.trade.cash_in = 0;
 }
 
+/// Open the trade menu (T key or options). In a network game the first
+/// offer must never be aimed at yourself, so the target is advanced.
+fn open_trade_menu(app: &mut App) {
+    app.trade.open = true;
+    app.opt_open = false;
+    app.mort_menu = false;
+    trade_reset(app);
+    if app.net.net_active {
+        if let Some(g) = app.game.as_ref() {
+            if app.trade.target == g.current {
+                trade_cycle_target(app, 1);
+            }
+        }
+    }
+}
+
+/// Compact "properties + cash" summary for the trade-offer popup lines.
+fn offer_summary(spaces: &[usize], cash: u32) -> String {
+    let mut s = String::new();
+    if !spaces.is_empty() {
+        let names: Vec<String> = spaces.iter()
+            .map(|&x| BOARD.get(x).map(|b| b.name.to_string()).unwrap_or_else(|| format!("#{}", x)))
+            .collect();
+        s = names.join(", ");
+        if cash > 0 {
+            s.push_str(&format!(" + ${}", cash));
+        }
+    } else if cash > 0 {
+        s = format!("${}", cash);
+    } else {
+        s = "NOTHING".to_string();
+    }
+    if s.chars().count() > 86 {
+        let cut: String = s.chars().take(83).collect();
+        s = format!("{}...", cut);
+    }
+    s
+}
+
 /// Send the offer: AI partners answer instantly, human partners get the Y/N screen.
+/// In a network game the offer travels to the server instead.
 fn trade_propose(app: &mut App) {
     let (from, to) = {
         let g = app.game.as_ref().unwrap();
         (g.current, app.trade.target.min(g.players.len() - 1))
     };
+    if app.net.net_active {
+        // the server owns the game: send the intention, keep waiting for
+        // the target's answer (T withdraws the offer)
+        net_send(app, NetCmd::TradePropose {
+            to,
+            give: app.trade.give.clone(),
+            get: app.trade.get.clone(),
+            cash_out: app.trade.cash_out,
+            cash_in: app.trade.cash_in,
+        });
+        trade_clear(app);
+        app.trade.await_resp = true;
+        return;
+    }
     let err = {
         let g = app.game.as_ref().unwrap();
         g.trade_error(from, to, &app.trade.give, &app.trade.get, app.trade.cash_out, app.trade.cash_in)
@@ -267,6 +321,10 @@ enum NetPopup {
     Started,
     /// Ask what to do with a saved local game (after disconnect / back).
     ResumeSaved,
+    /// An incoming network trade offer: ACCEPT (Y) or REJECT (N). The
+    /// strings are pre-formatted from the game snapshot when the offer
+    /// arrives, so rendering needs no board lookup.
+    TradeOffer { seat: usize, l1: String, l2: String, l3: String },
 }
 
 /// Everything a popup needs to render, with owned strings so the view can
@@ -275,6 +333,8 @@ struct PopupText {
     title: &'static str,
     l1: String,
     l2: String,
+    /// optional third detail line (trade offers: the "wants" list)
+    l3: Option<String>,
     buttons: bool,
     b0: &'static str,
     b1: &'static str,
@@ -312,6 +372,8 @@ struct NetState {
     /// Per-seat ready flags, parallel to lobby seats (from the server).
     ready: Vec<bool>,
     popup: Option<NetPopup>,
+    /// A trade offer that arrived while another popup was up; shown next.
+    offer_wait: Option<NetPopup>,
     pending_state: Option<Game>,
     // ---- shoutbox ----
     /// (name, message) pairs, oldest first, capped.
@@ -353,6 +415,7 @@ impl NetState {
             known_seats: 0,
             ready: Vec::new(),
             popup: None,
+            offer_wait: None,
             pending_state: None,
             chat: Vec::new(),
             chat_open: true,
@@ -379,11 +442,13 @@ impl NetState {
                 buttons: true,
                 b0: "JOIN NETWORK GAME",
                 b1: "NOT NOW",
+                l3: None,
             }),
             Some(NetPopup::Waiting) => Some(PopupText {
                 title: "WAITING",
                 l1: "WAITING FOR OTHER PLAYERS TO BE READY".into(),
                 l2: format!("{}/{} PLAYERS READY  -  YOU CAN PLAY A LOCAL GAME", self.ready_count(), self.max_players),
+                l3: None,
                 buttons: false,
                 b0: "",
                 b1: "",
@@ -392,6 +457,7 @@ impl NetState {
                 title: "NETWORK GAME",
                 l1: "THE NETWORK GAME STARTED".into(),
                 l2: "YOUR LOCAL GAME WAS SAVED - RESUME IT AFTERWARDS".into(),
+                l3: None,
                 buttons: false,
                 b0: "",
                 b1: "",
@@ -403,6 +469,16 @@ impl NetState {
                 buttons: true,
                 b0: "RESUME LOCAL GAME",
                 b1: "DISCARD",
+                l3: None,
+            }),
+            Some(NetPopup::TradeOffer { ref l1, ref l2, ref l3, .. }) => Some(PopupText {
+                title: "TRADE OFFER",
+                l1: l1.clone(),
+                l2: l2.clone(),
+                l3: Some(l3.clone()),
+                buttons: true,
+                b0: "ACCEPT  (Y)",
+                b1: "REJECT  (N)",
             }),
             None => None,
         }
@@ -800,12 +876,57 @@ fn net_event(app: &mut App, ev: NetEvent) {
             n.status_err = true;
             n.status = format!("SERVER: {}", m);
             if let Some(g) = app.game.as_mut() { g.log(format!("SERVER: {}", m)); }
+            // a rejected offer must not leave the client stuck "waiting"
+            if app.trade.await_resp {
+                app.trade.await_resp = false;
+            }
         }
         NetEvent::Chat(name, msg) => {
             n.chat.push((name, msg));
             if n.chat.len() > 40 {
                 let k = n.chat.len() - 40;
                 n.chat.drain(..k);
+            }
+        }
+        NetEvent::TradeOffer { from, give, get, cash_out, cash_in } => {
+            // an offer for us: show it as a popup. If another popup is up,
+            // hold it back until that one is gone (the server only ever
+            // holds one pending offer at a time, so one slot is enough).
+            let from_name = app.game.as_ref()
+                .and_then(|g| g.players.get(from).map(|p| p.name.clone()))
+                .unwrap_or_else(|| format!("PLAYER {}", from + 1));
+            let (gives, wants) = (
+                offer_summary(&give, cash_out),
+                offer_summary(&get, cash_in),
+            );
+            let popup = NetPopup::TradeOffer {
+                seat: from,
+                l1: format!("{} OFFERS YOU A TRADE", from_name),
+                l2: format!("THEY GIVE:  {}", gives),
+                l3: format!("THEY WANT: {}", wants),
+            };
+            if n.popup.is_none() {
+                n.popup = Some(popup);
+            } else {
+                n.offer_wait = Some(popup);
+            }
+        }
+        NetEvent::TradeResult { ok, m, from } => {
+            let _ = ok;
+            // our own offer got an answer (or the server cleared it): stop
+            // waiting - the outcome itself is in the game log via State
+            if app.trade.await_resp && from == n.seat {
+                app.trade.await_resp = false;
+            }
+            // the proposer withdrew or left: close a matching offer popup
+            let close = matches!(&n.popup, Some(NetPopup::TradeOffer { seat, .. }) if *seat == from);
+            if close {
+                n.popup = None;
+            }
+            if m == "PLAYER LEFT" || m == "WITHDRAWN" {
+                if let Some(g) = app.game.as_mut() {
+                    g.log(format!("TRADE OFFER ENDED: {}", m));
+                }
             }
         }
         NetEvent::Disconnected => {
@@ -858,6 +979,12 @@ fn net_poll(app: &mut App) {
     };
     for ev in evs {
         net_event(app, ev);
+    }
+    // a held-back trade offer pops up as soon as no other popup is up
+    if app.net.popup.is_none() {
+        if let Some(p) = app.net.offer_wait.take() {
+            app.net.popup = Some(p);
+        }
     }
     // keepalive so NATs/firewalls don't drop the connection
     if app.net.client.is_some() && app.time - app.net.last_ping > 5.0 {
@@ -1018,6 +1145,7 @@ fn net_shots(prefix: &str) {
             title: "PLAYERS READY",
             line1: "ANNA JOINED THE LOBBY",
             line2: "2/4 PLAYERS - READY TO PLAY?",
+            line3: None,
             buttons: true,
             btn0: "JOIN NETWORK GAME",
             btn1: "NOT NOW",
@@ -1035,6 +1163,7 @@ fn net_shots(prefix: &str) {
             title: "WAITING",
             line1: "WAITING FOR OTHER PLAYERS TO BE READY",
             line2: "2/3 PLAYERS READY  -  YOU CAN PLAY A LOCAL GAME",
+            line3: None,
             buttons: false,
             btn0: "",
             btn1: "",
@@ -1055,7 +1184,7 @@ fn net_shots(prefix: &str) {
         render::render(&mut fb, &mut zbuf, &cam2, &scene2, scene::board_textures(), W, H);
         ui::draw_board_labels(&mut fb, W, H, &g, &cam2, None);
         let prompt = prompt_for(&g, true);
-        ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0);
+        ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false);
         ui::draw_net_strip(&mut fb, W, H, "NETWORK: 'FRIDAY NIGHT' - WAITING FOR PLAYERS (2/3)", 0.35);
         png::write_png(&format!("{}_strip.png", prefix), W, H, &to_rgb(&fb));
     }
@@ -1136,7 +1265,7 @@ fn screenshot(path: &str) {
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
     let prompt = prompt_for(&g, true);
-    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0);
+    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false);
 
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {}", path);
@@ -1618,15 +1747,24 @@ fn main() {
             // any key, Y/N answer the interactive ones
             if app.net.popup.is_some() {
                 let kind_resume = matches!(app.net.popup, Some(NetPopup::ResumeSaved));
+                let kind_trade = matches!(app.net.popup, Some(NetPopup::TradeOffer { .. }));
                 let passive = matches!(app.net.popup, Some(NetPopup::Waiting) | Some(NetPopup::Started));
                 if passive && !window.get_keys_pressed(KeyRepeat::No).is_empty() {
                     app.net.popup = None;
                 } else if !passive {
                     if window.is_key_pressed(Key::Y, KeyRepeat::No) {
-                        if kind_resume { net_resume_saved(&mut app); } else { net_enter_game(&mut app); }
+                        if kind_trade {
+                            net_send(&mut app, NetCmd::TradeResp { ok: true });
+                            app.net.popup = None;
+                        } else if kind_resume { net_resume_saved(&mut app); } else { net_enter_game(&mut app); }
                     }
-                    if window.is_key_pressed(Key::N, KeyRepeat::No) && kind_resume {
-                        net_discard_saved(&mut app);
+                    if window.is_key_pressed(Key::N, KeyRepeat::No) && (kind_resume || kind_trade) {
+                        if kind_trade {
+                            net_send(&mut app, NetCmd::TradeResp { ok: false });
+                            app.net.popup = None;
+                        } else {
+                            net_discard_saved(&mut app);
+                        }
                     }
                 }
             }
@@ -1638,15 +1776,14 @@ fn main() {
             if window.is_key_pressed(Key::T, KeyRepeat::No)
                 && human_turn && !anim_active && !buy_showing && app.net.popup.is_none()
             {
-                if app.net.net_active {
-                    app.game.as_mut().unwrap().log("TRADING IS OFFLINE IN NETWORK GAMES".to_string());
+                if app.net.net_active && app.trade.await_resp {
+                    // T while waiting: withdraw the pending network offer
+                    net_send(&mut app, NetCmd::TradeCancel);
+                    app.trade.await_resp = false;
                 } else if app.trade.open {
                     trade_clear(&mut app);
                 } else {
-                    app.trade.open = true;
-                    app.opt_open = false;
-                    app.mort_menu = false;
-                    trade_reset(&mut app);
+                    open_trade_menu(&mut app);
                 }
             }
             let hctx = ui::HitCtx {
@@ -1711,11 +1848,20 @@ fn main() {
                     IHit::MortRow(k) => { app.mort_sel = k; }
                     IHit::MortMort | IHit::MortUnmort => {
                         let unm = ihit == IHit::MortUnmort;
-                        if let Some(g) = app.game.as_mut() {
-                            let p = g.current;
-                            let props = g.player_props(p);
-                            if app.mort_sel < props.len() {
-                                let s = props[app.mort_sel];
+                        let target = {
+                            let g = app.game.as_ref().unwrap();
+                            let props = g.player_props(g.current);
+                            if app.mort_sel < props.len() { Some(props[app.mort_sel]) } else { None }
+                        };
+                        if let Some(s) = target {
+                            if app.net.net_active {
+                                // the server validates and applies the action
+                                net_send(&mut app, NetCmd::Act {
+                                    a: if unm { "unmortgage" } else { "mortgage" }.into(),
+                                    space: Some(s),
+                                });
+                            } else if let Some(g) = app.game.as_mut() {
+                                let p = g.current;
                                 let ok = if unm { g.unmortgage_property(p, s) } else { g.mortgage_property(p, s) };
                                 if !ok {
                                     g.log(if unm { "CANNOT UNMORTGAGE (NOT ENOUGH CASH)".to_string() }
@@ -1746,28 +1892,20 @@ fn main() {
                             }
                         }
                         3 => {
-                            // TRADE MENU
-                            if app.net.net_active {
-                                if let Some(g) = app.game.as_mut() { g.log("TRADING IS OFFLINE IN NETWORK GAMES".to_string()); }
-                            } else {
-                                app.opt_open = false;
-                                if human_turn && !anim_active && !buy_showing {
-                                    app.trade.open = true;
-                                    app.mort_menu = false;
-                                    trade_reset(&mut app);
-                                }
+                            // TRADE MENU - in network games the offer goes
+                            // through the server (same menu as local)
+                            app.opt_open = false;
+                            if human_turn && !anim_active && !buy_showing && !app.trade.await_resp {
+                                open_trade_menu(&mut app);
                             }
                         }
                         4 => {
-                            // MORTGAGE MENU
-                            if app.net.net_active {
-                                if let Some(g) = app.game.as_mut() { g.log("MORTGAGE IS OFFLINE IN NETWORK GAMES".to_string()); }
-                            } else {
-                                app.opt_open = false;
-                                if human_turn {
-                                    app.mort_menu = true;
-                                    app.mort_sel = 0;
-                                }
+                            // MORTGAGE MENU - in network games the actions
+                            // go through the server
+                            app.opt_open = false;
+                            if human_turn {
+                                app.mort_menu = true;
+                                app.mort_sel = 0;
                             }
                         }
                         5 => {
@@ -1829,10 +1967,19 @@ fn main() {
                     IHit::NetPopup(a) => {
                         let kind_join = matches!(app.net.popup, Some(NetPopup::Joined(_)));
                         let kind_resume = matches!(app.net.popup, Some(NetPopup::ResumeSaved));
-                        match (kind_join, kind_resume, a) {
-                            (true, _, ui::NetPopupAction::Join) => net_enter_game(&mut app),
-                            (_, true, ui::NetPopupAction::Join) => net_resume_saved(&mut app),
-                            (_, true, ui::NetPopupAction::Later) => net_discard_saved(&mut app),
+                        let kind_trade = matches!(app.net.popup, Some(NetPopup::TradeOffer { .. }));
+                        match (kind_join, kind_resume, kind_trade, a) {
+                            (true, _, _, ui::NetPopupAction::Join) => net_enter_game(&mut app),
+                            (_, true, _, ui::NetPopupAction::Join) => net_resume_saved(&mut app),
+                            (_, _, true, ui::NetPopupAction::Join) => {
+                                net_send(&mut app, NetCmd::TradeResp { ok: true });
+                                app.net.popup = None;
+                            }
+                            (_, true, _, ui::NetPopupAction::Later) => net_discard_saved(&mut app),
+                            (_, _, true, ui::NetPopupAction::Later) => {
+                                net_send(&mut app, NetCmd::TradeResp { ok: false });
+                                app.net.popup = None;
+                            }
                             _ => app.net.popup = None,
                         }
                     }
@@ -1888,9 +2035,7 @@ fn main() {
             let mut m_toggled = false;
             if window.is_key_pressed(Key::M, KeyRepeat::No) && human_turn && !anim_active && !app.trade.open && app.net.popup.is_none() {
                 m_toggled = true;
-                if app.net.net_active {
-                    if let Some(g) = app.game.as_mut() { g.log("MORTGAGE IS OFFLINE IN NETWORK GAMES".to_string()); }
-                } else if app.mort_menu {
+                if app.mort_menu {
                     app.mort_menu = false;
                 } else {
                     app.mort_menu = true;
@@ -1911,14 +2056,22 @@ fn main() {
                     let s = props[app.mort_sel];
                     let p = app.game.as_ref().unwrap().current;
                     if window.is_key_pressed(Key::U, KeyRepeat::No) {
-                        let g = app.game.as_mut().unwrap();
-                        if !g.unmortgage_property(p, s) {
-                            g.log("CANNOT UNMORTGAGE (NOT ENOUGH CASH)".to_string());
+                        if app.net.net_active {
+                            net_send(&mut app, NetCmd::Act { a: "unmortgage".into(), space: Some(s) });
+                        } else {
+                            let g = app.game.as_mut().unwrap();
+                            if !g.unmortgage_property(p, s) {
+                                g.log("CANNOT UNMORTGAGE (NOT ENOUGH CASH)".to_string());
+                            }
                         }
                     } else if window.is_key_pressed(Key::X, KeyRepeat::No) {
-                        let g = app.game.as_mut().unwrap();
-                        if !g.mortgage_property(p, s) {
-                            g.log("CANNOT MORTGAGE (ALREADY MORTGAGED OR BUILDINGS BUILT)".to_string());
+                        if app.net.net_active {
+                            net_send(&mut app, NetCmd::Act { a: "mortgage".into(), space: Some(s) });
+                        } else {
+                            let g = app.game.as_mut().unwrap();
+                            if !g.mortgage_property(p, s) {
+                                g.log("CANNOT MORTGAGE (ALREADY MORTGAGED OR BUILDINGS BUILT)".to_string());
+                            }
                         }
                     }
                 }
@@ -1983,7 +2136,7 @@ fn main() {
                     ui::draw_net_panel(&mut fb, W, H, &pv, hov, app.time);
                 }
                 if let Some(pt) = app.net.popup_text() {
-                    let view = ui::NetPopupView { title: pt.title, line1: &pt.l1, line2: &pt.l2, buttons: pt.buttons, btn0: pt.b0, btn1: pt.b1 };
+                    let view = ui::NetPopupView { title: pt.title, line1: &pt.l1, line2: &pt.l2, line3: pt.l3.clone(), buttons: pt.buttons, btn0: pt.b0, btn1: pt.b1 };
                     let hov = mpos.and_then(|(mx, my)| ui::net_popup_hit(mx, my, W, H));
                     ui::draw_net_popup(&mut fb, W, H, &view, hov, app.time);
                 }
@@ -2039,13 +2192,15 @@ fn main() {
                 let my_turn_net = !app.net.net_active || g.current == app.net.seat;
                 let prompt = if anim_active || buy_showing || app.trade.open || app.net.popup.is_some() {
                     String::new()
+                } else if app.trade.await_resp && app.net.net_active {
+                    "TRADE OFFER SENT  -  PRESS T TO WITHDRAW".to_string()
                 } else if app.net.net_active && !my_turn_net {
                     if g.cur().is_ai() { "COMPUTER IS THINKING...".to_string() }
                     else { format!("WAITING FOR {}...", g.players[g.current].name) }
                 } else {
                     prompt_for(g, my_turn_net)
                 };
-                ui::draw_game_ui(&mut fb, W, H, g, &prompt, my_turn_net, ihit, app.time);
+                ui::draw_game_ui(&mut fb, W, H, g, &prompt, my_turn_net, ihit, app.time, shoutbox_visible(&app));
                 ui::draw_options_pill(&mut fb, W, H, app.opt_open, ihit);
                 if app.opt_open {
                     ui::draw_options_menu(&mut fb, W, H,
@@ -2097,7 +2252,7 @@ fn main() {
                     ui::draw_shoutbox(&mut fb, W, H, &app.net.chat, &app.net.chat_input, app.net.chat_focus, app.time);
                 }
                 if let Some(pt) = app.net.popup_text() {
-                    let view = ui::NetPopupView { title: pt.title, line1: &pt.l1, line2: &pt.l2, buttons: pt.buttons, btn0: pt.b0, btn1: pt.b1 };
+                    let view = ui::NetPopupView { title: pt.title, line1: &pt.l1, line2: &pt.l2, line3: pt.l3.clone(), buttons: pt.buttons, btn0: pt.b0, btn1: pt.b1 };
                     let hov = match ihit { IHit::NetPopup(a) => Some(a), _ => None };
                     ui::draw_net_popup(&mut fb, W, H, &view, hov, app.time);
                 }

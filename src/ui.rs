@@ -653,7 +653,7 @@ fn prop_chip(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, space: usize,
 // ================= in-game UI =================
 
 pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
-                    my_turn: bool, ihit: IHit, t: f32) {
+                    my_turn: bool, ihit: IHit, t: f32, shout_bottom: bool) {
     let cur = &g.players[g.current];
     // in a network game the buy popup belongs to the player whose turn it
     // is - everyone else just watches the decision
@@ -798,7 +798,10 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
     y += 8;
     text_shadow(fb, w, h, ix, y, "LOG:", 1, rgb(150, 165, 195));
     y += 12;
-    let avail = (py + ph - 12 - y) / 11;
+    // when the shoutbox sits at the bottom of this panel, the log stops
+    // above it instead of hiding its newest lines behind the box
+    let log_bottom = if shout_bottom { (h as i64) - 176 - 8 } else { py + ph - 12 };
+    let avail = ((log_bottom - y) / 11).max(0);
     let n = g.log.len().min(avail as usize);
     let max_chars = (iw / 6) as usize;
     for (k, line) in g.log[g.log.len() - n..].iter().enumerate() {
@@ -1607,10 +1610,13 @@ pub fn draw_net_panel(fb: &mut [u32], w: usize, h: usize, v: &NetPanelView,
         1, rgb(120, 134, 160));
 }
 
-/// Shoutbox geometry: a small chat box pinned to the bottom-left, clear of
-/// the prompt pill (top centre) and the log panel (right).
+/// Shoutbox geometry: pinned to the BOTTOM of the right panel (the players /
+/// properties / log card), aligned with its inner margin. The game log
+/// shrinks to stay clear of it while it is visible.
 pub fn shoutbox_rect(w: usize, h: usize) -> (i64, i64, i64, i64) {
-    (12, h as i64 - 176, 348, 164)
+    // right panel: x = w-340 .. w-10 (inner x = w-328, width 306);
+    // panel bottom edge is h-10, so the box ends 2px above it
+    (w as i64 - 328, h as i64 - 176, 306, 164)
 }
 
 pub fn in_shoutbox(mx: i64, my: i64, w: usize, h: usize) -> bool {
@@ -1674,6 +1680,9 @@ pub struct NetPopupView<'a> {
     pub title: &'a str,
     pub line1: &'a str,
     pub line2: &'a str,
+    /// optional third detail line (trade offers use it for the "wants"
+    /// list under the "gives" list)
+    pub line3: Option<String>,
     /// false = passive notice: no buttons, click / any key dismisses it.
     pub buttons: bool,
     pub btn0: &'a str,
@@ -1706,6 +1715,9 @@ pub fn draw_net_popup(fb: &mut [u32], w: usize, h: usize, v: &NetPopupView,
     menu_card(fb, w, h, x, y, rw, rh, v.title, 2);
     text_center_shadow(fb, w, h, x + rw / 2, y + 74, v.line1, 2, rgb(245, 246, 252));
     text_center_shadow(fb, w, h, x + rw / 2, y + 106, v.line2, 1, rgb(170, 200, 235));
+    if let Some(l3) = &v.line3 {
+        text_center_shadow(fb, w, h, x + rw / 2, y + 128, l3, 1, rgb(232, 186, 150));
+    }
     let pulse = 0.5 + 0.5 * (t * 2.6).sin();
     if v.buttons {
         let (bx, by, bw, bh) = popup_btn(0, w, h);

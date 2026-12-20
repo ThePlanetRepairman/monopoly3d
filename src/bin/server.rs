@@ -39,7 +39,7 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{accept_async_with_config, WebSocketStream};
 
-use monopoly3d_lib::game::{Game, Kind, Phase};
+use monopoly3d_lib::game::{Game, Kind, Phase, BOARD};
 use monopoly3d_lib::protocol::{sanitize_game, sanitize_name, C2S, GameInfo, S2C};
 
 type Ws = WebSocketStream<TcpStream>;
@@ -142,11 +142,26 @@ struct Room {
     game: Option<Game>,
     started: bool,
     ai_next: Option<tokio::time::Instant>,
+    /// A trade offer held until the target seat answers it. Only one at a
+    /// time; cleared when the game (re)starts, when it is answered,
+    /// withdrawn, or when either side disconnects.
+    pending_offer: Option<Offer>,
+}
+
+/// A trade offer held by the server between proposer and target.
+#[derive(Clone)]
+struct Offer {
+    from: usize,
+    to: usize,
+    give: Vec<usize>,
+    get: Vec<usize>,
+    cash_out: u32,
+    cash_in: u32,
 }
 
 impl Room {
     fn new(code: String) -> Room {
-        Room { code, host_seat: 0, seats: vec![Seat::empty(); 4], max_players: 2, game: None, started: false, ai_next: None }
+        Room { code, host_seat: 0, seats: vec![Seat::empty(); 4], max_players: 2, game: None, started: false, ai_next: None, pending_offer: None }
     }
     fn broadcast(&self, msg: &S2C) {
         for s in &self.seats {
@@ -311,6 +326,16 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browse
             room.seats[seat].tx = None;
             // a disconnected player is never "ready" for the start gate
             room.seats[seat].ready = false;
+            // a pending trade involving the leaver can never be answered:
+            // drop it and tell the other side so no popup/wait stays stuck
+            if let Some(o) = room.pending_offer.take() {
+                if o.from == seat || o.to == seat {
+                    let other = if o.from == seat { o.to } else { o.from };
+                    if let Some(tx) = &room.seats[other].tx {
+                        let _ = tx.send(S2C::TradeResult { ok: false, m: "PLAYER LEFT".into(), from: o.from });
+                    }
+                }
+            }
         }
     }
     drop(rooms);
@@ -347,6 +372,7 @@ fn begin_game(room: &mut Room) {
     room.game = Some(game);
     room.started = true;
     room.ai_next = Some(tokio::time::Instant::now());
+    room.pending_offer = None;
     room.game.as_mut().unwrap().seq += 1;
     let state = S2C::State { game: room.game.clone().unwrap() };
     room.broadcast(&state);
@@ -598,6 +624,7 @@ async fn handle_message(
             room.game = None;
             room.started = false;
             room.ai_next = None;
+            room.pending_offer = None;
             // everyone has to signal ready again for the next round
             for s in room.seats.iter_mut() {
                 s.ready = false;
@@ -682,6 +709,38 @@ async fn handle_message(
                         return;
                     }
                 }
+                "mortgage" => {
+                    let s = match space {
+                        Some(s) if s < 40 => s,
+                        _ => { send(S2C::Err { m: "bad space".into() }); return; }
+                    };
+                    if game.owner[s] != Some(seat) {
+                        send(S2C::Err { m: "not your property".into() }); return;
+                    }
+                    if game.houses[s] > 0 {
+                        send(S2C::Err { m: "sell buildings first".into() }); return;
+                    }
+                    if game.mortgaged[s] {
+                        send(S2C::Err { m: "already mortgaged".into() }); return;
+                    }
+                    game.mortgage_property(seat, s);
+                }
+                "unmortgage" => {
+                    let s = match space {
+                        Some(s) if s < 40 => s,
+                        _ => { send(S2C::Err { m: "bad space".into() }); return; }
+                    };
+                    if game.owner[s] != Some(seat) {
+                        send(S2C::Err { m: "not your property".into() }); return; }
+                    if !game.mortgaged[s] {
+                        send(S2C::Err { m: "not mortgaged".into() }); return;
+                    }
+                    let cost = (BOARD[s].price / 2) + ((BOARD[s].price / 2) / 10);
+                    if game.players[seat].cash < cost {
+                        send(S2C::Err { m: format!("not enough cash to unmortgage (need {})", cost) }); return;
+                    }
+                    game.unmortgage_property(seat, s);
+                }
                 // building is allowed while awaiting END TURN (that is the
                 // whole point of the explicit end-turn pause)
                 _ => {
@@ -693,6 +752,155 @@ async fn handle_message(
             game.seq += 1;
             let state = game.clone();
             room.broadcast(&S2C::State { game: state });
+            }
+        }
+
+        C2S::TradePropose { to, give, get, cash_out, cash_in } => {
+            let mut rooms = rooms.lock().await;
+            let (code, seat) = match (&conn.room, conn.seat) {
+                (Some(c), Some(s)) => (c.clone(), s),
+                _ => { send(S2C::Err { m: "join a room first".into() }); return; }
+            };
+            let room = match rooms.get_mut(&code) {
+                Some(r) => r,
+                None => { send(S2C::Err { m: "room gone".into() }); return; }
+            };
+            // --- validation: same gates as every other action ---
+            let game = match room.game.as_ref() {
+                Some(g) => g,
+                None => { send(S2C::Err { m: "game not started".into() }); return; }
+            };
+            if game.current != seat {
+                send(S2C::Err { m: "not your turn".into() }); return;
+            }
+            if game.phase == Phase::GameOver {
+                send(S2C::Err { m: "game is over".into() }); return;
+            }
+            if to >= game.players.len() || to == seat {
+                send(S2C::Err { m: "bad trade partner".into() }); return;
+            }
+            if room.pending_offer.is_some() {
+                send(S2C::Err { m: "a trade offer is already pending".into() }); return;
+            }
+            // sanitise the lists: bounds, dedupe, cap
+            let clean = |v: Vec<usize>| -> Vec<usize> {
+                let mut s: Vec<usize> = v.into_iter().filter(|&x| x < 40).collect();
+                s.sort();
+                s.dedup();
+                s.truncate(20);
+                s
+            };
+            let give = clean(give);
+            let get = clean(get);
+            let cash_out = cash_out.min(1_000_000);
+            let cash_in = cash_in.min(1_000_000);
+            if let Some(e) = game.trade_error(seat, to, &give, &get, cash_out, cash_in) {
+                send(S2C::Err { m: e }); return;
+            }
+            if game.players[to].kind == Kind::Ai {
+                // AI seats answer instantly, exactly like in the local game
+                let accept = game.ai_trade_accepts(to, seat, &give, &get, cash_out, cash_in);
+                let g = room.game.as_mut().unwrap();
+                let mut done = false;
+                if accept {
+                    done = g.exec_trade(seat, to, &give, &get, cash_out, cash_in);
+                }
+                if !done {
+                    g.log(format!("{} DECLINES THE TRADE.", g.players[to].name));
+                }
+                trim_log(g);
+                g.seq += 1;
+                let state = g.clone();
+                room.broadcast(&S2C::State { game: state });
+                if let Some(tx) = &room.seats[seat].tx {
+                    let _ = tx.send(S2C::TradeResult { ok: done, m: if done { "ACCEPTED".into() } else { "DECLINED".into() }, from: seat });
+                }
+            } else {
+                // hold the offer and unicast it to the target only
+                room.pending_offer = Some(Offer { from: seat, to, give: give.clone(), get: get.clone(), cash_out, cash_in });
+                if let Some(tx) = &room.seats[to].tx {
+                    let _ = tx.send(S2C::TradeOffer { from: seat, give, get, cash_out, cash_in });
+                }
+            }
+        }
+
+        C2S::TradeResp { ok } => {
+            let mut rooms = rooms.lock().await;
+            let (code, seat) = match (&conn.room, conn.seat) {
+                (Some(c), Some(s)) => (c.clone(), s),
+                _ => { send(S2C::Err { m: "join a room first".into() }); return; }
+            };
+            let room = match rooms.get_mut(&code) {
+                Some(r) => r,
+                None => { send(S2C::Err { m: "room gone".into() }); return; }
+            };
+            let offer = match room.pending_offer.clone() {
+                Some(o) => o,
+                None => { send(S2C::Err { m: "no pending offer".into() }); return; }
+            };
+            if offer.to != seat {
+                send(S2C::Err { m: "this offer is not for you".into() }); return;
+            }
+            let game = match room.game.as_mut() {
+                Some(g) => g,
+                None => { room.pending_offer = None; send(S2C::Err { m: "game not started".into() }); return; }
+            };
+            // the world may have moved on since the offer went out (rolls,
+            // buys, rents): the engine re-validates before anything changes
+            // hands, so a stale offer can never transfer property illegally
+            if let Some(e) = game.trade_error(offer.from, offer.to, &offer.give, &offer.get, offer.cash_out, offer.cash_in) {
+                room.pending_offer = None;
+                send(S2C::Err { m: e.clone() });
+                if let Some(tx) = &room.seats[offer.from].tx {
+                    let _ = tx.send(S2C::TradeResult { ok: false, m: e, from: offer.from });
+                }
+                return;
+            }
+            let mut done = false;
+            if ok {
+                done = game.exec_trade(offer.from, offer.to, &offer.give, &offer.get, offer.cash_out, offer.cash_in);
+            }
+            if !done {
+                if ok {
+                    game.log("TRADE FELL THROUGH".to_string());
+                } else {
+                    game.log(format!("{} DECLINES THE TRADE.", game.players[offer.to].name));
+                }
+            }
+            room.pending_offer = None;
+            trim_log(game);
+            game.seq += 1;
+            let state = game.clone();
+            room.broadcast(&S2C::State { game: state });
+            if let Some(tx) = &room.seats[offer.from].tx {
+                let _ = tx.send(S2C::TradeResult { ok: done, m: if done { "ACCEPTED".into() } else { "DECLINED".into() }, from: offer.from });
+            }
+        }
+
+        C2S::TradeCancel => {
+            let mut rooms = rooms.lock().await;
+            let (code, seat) = match (&conn.room, conn.seat) {
+                (Some(c), Some(s)) => (c.clone(), s),
+                _ => { send(S2C::Err { m: "join a room first".into() }); return; }
+            };
+            let room = match rooms.get_mut(&code) {
+                Some(r) => r,
+                None => { send(S2C::Err { m: "room gone".into() }); return; }
+            };
+            match room.pending_offer.clone() {
+                Some(o) if o.from == seat => {
+                    room.pending_offer = None;
+                    // tell the target (close the offer popup) and ourselves
+                    let msg = || S2C::TradeResult { ok: false, m: "WITHDRAWN".into(), from: seat };
+                    if let Some(tx) = &room.seats[o.to].tx {
+                        let _ = tx.send(msg());
+                    }
+                    if let Some(tx) = &room.seats[seat].tx {
+                        let _ = tx.send(msg());
+                    }
+                }
+                Some(_) => { send(S2C::Err { m: "you have no pending offer".into() }); }
+                None => { send(S2C::Err { m: "no pending offer".into() }); }
             }
         }
 

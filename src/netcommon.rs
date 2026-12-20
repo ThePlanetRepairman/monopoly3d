@@ -84,6 +84,12 @@ pub enum NetCmd {
     Ready(bool),
     StartNow,
     Restart,
+    /// Trade proposal to another seat; the server validates and forwards it.
+    TradePropose { to: usize, give: Vec<usize>, get: Vec<usize>, cash_out: u32, cash_in: u32 },
+    /// Answer to a pending incoming offer.
+    TradeResp { ok: bool },
+    /// Withdraw our pending offer.
+    TradeCancel,
     /// Shoutbox message; `name` is only used while browsing (seated players
     /// chat under their authoritative seat name).
     Say { msg: String, name: String },
@@ -101,6 +107,10 @@ pub enum NetEvent {
     Rooms(Vec<GameInfo>),
     /// A shoutbox message from the server.
     Chat(String, String),
+    /// An incoming trade offer addressed to this seat.
+    TradeOffer { from: usize, give: Vec<usize>, get: Vec<usize>, cash_out: u32, cash_in: u32 },
+    /// Outcome of our pending offer, or a withdrawal notice for a target.
+    TradeResult { ok: bool, m: String, from: usize },
     State(Box<Game>),
     Err(String),
     /// Socket closed (either side, or we asked to disconnect).
@@ -218,6 +228,9 @@ async fn run(
                     Some(NetCmd::Ready(ok)) => C2S::Ready { ok },
                     Some(NetCmd::StartNow) => C2S::StartNow,
                     Some(NetCmd::Restart) => C2S::Restart,
+                    Some(NetCmd::TradePropose { to, give, get, cash_out, cash_in }) => C2S::TradePropose { to, give, get, cash_out, cash_in },
+                    Some(NetCmd::TradeResp { ok }) => C2S::TradeResp { ok },
+                    Some(NetCmd::TradeCancel) => C2S::TradeCancel,
                     Some(NetCmd::Say { msg, name }) => C2S::Say {
                         name: if name.trim().is_empty() { None } else { Some(name) },
                         msg,
@@ -243,6 +256,8 @@ async fn run(
                                 S2C::Lobby { seats, ready, started, host, max_players } => NetEvent::Lobby { seats, ready, started, host, max_players },
                                 S2C::Rooms { games } => NetEvent::Rooms(games),
                                 S2C::Chat { name, msg } => NetEvent::Chat(name, msg),
+                                S2C::TradeOffer { from, give, get, cash_out, cash_in } => NetEvent::TradeOffer { from, give, get, cash_out, cash_in },
+                                S2C::TradeResult { ok, m, from } => NetEvent::TradeResult { ok, m, from },
                                 S2C::State { game } => NetEvent::State(Box::new(game)),
                                 S2C::Err { m } => NetEvent::Err(m),
                                 S2C::Pong => continue,
