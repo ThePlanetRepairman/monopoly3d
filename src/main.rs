@@ -641,6 +641,30 @@ fn net_panel_view(app: &App) -> ui::NetPanelView<'_> {
     }
 }
 
+/// Hit-test context for the modal house-rules menu (topmost, so everything
+/// else is inert). `panel` says whether the lobby panel is underneath.
+fn rules_menu_hitctx(app: &App, panel: bool) -> ui::HitCtx {
+    ui::HitCtx {
+        w: W, h: H, buy: false, buy_rect: ui::ig::buy_slot(W, H), end: false,
+        mort: false, mort_rows: 0, opt_open: false, game_over: false,
+        trade: false, trade_await: false, trade_rows: 0,
+        net_popup: false, net_panel: panel, rules_menu: true, auc: false,
+        np_host: app.net.host, np_started: app.net.started,
+        np_active: app.net.net_active,
+        np_humans: ui::lobby_humans(&app.net.lobby),
+    }
+}
+
+/// Which house-rules set the open rules menu edits: local games use the
+/// client-side `rules`, a joined net lobby the server room's rules.
+fn rules_menu_rules(app: &App) -> Rules {
+    if app.net.connected && !app.net.room.is_empty() && !app.net.net_active {
+        app.net.rules.clone()
+    } else {
+        app.rules.clone()
+    }
+}
+
 fn net_panel_action(app: &mut App, a: ui::NetPanelAction) {
     match a {
         ui::NetPanelAction::Start => {
@@ -1908,14 +1932,44 @@ fn main() {
                 }
             } else if nsc == NetScreen::Panel {
                 // ---- lobby panel over the menu ----
-                let act = {
-                    let pv = net_panel_view(&app);
-                    mpos.and_then(|(mx, my)| ui::net_panel_hit(mx, my, &pv, W, H))
-                };
-                if mouse_clicked {
-                    if let Some(a) = act { net_panel_action(&mut app, a); }
+                if app.rules_menu {
+                    // the rules menu is modal on top of the lobby: only its
+                    // rows / DONE answer, clicks must never reach the lobby
+                    // buttons underneath
+                    if window.is_key_pressed(Key::Enter, KeyRepeat::No) {
+                        app.rules_menu = false;
+                    }
+                    if mouse_clicked {
+                        let ih = mpos.map(|(mx, my)| ui::ig::hit(mx, my, &rules_menu_hitctx(&app, true))).unwrap_or(IHit::None);
+                        match ih {
+                            IHit::RulesRow(i) => toggle_rules(&mut app, i),
+                            IHit::RulesDone => { app.rules_menu = false; }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    let act = {
+                        let pv = net_panel_view(&app);
+                        mpos.and_then(|(mx, my)| ui::net_panel_hit(mx, my, &pv, W, H))
+                    };
+                    if mouse_clicked {
+                        if let Some(a) = act { net_panel_action(&mut app, a); }
+                    }
                 }
             } else if let Some((mx, my)) = mpos {
+                if app.rules_menu {
+                    // the house-rules menu is modal on top of the start menu:
+                    // only its rows / DONE answer, clicks must never reach the
+                    // player rows or the START button underneath
+                    if mouse_clicked {
+                        let ih = ui::ig::hit(mx, my, &rules_menu_hitctx(&app, false));
+                        match ih {
+                            IHit::RulesRow(i) => toggle_rules(&mut app, i),
+                            IHit::RulesDone => { app.rules_menu = false; }
+                            _ => {}
+                        }
+                    }
+                } else {
                 let hov = ui::layout::hit(mx, my, app.count);
 
                 match hov {
@@ -1958,6 +2012,7 @@ fn main() {
                         _ => {}
                     }
                 }
+                }
             }
 
             // ---- keyboard (setup only) ----
@@ -1983,7 +2038,9 @@ fn main() {
             if window.is_key_pressed(Key::Key2, KeyRepeat::No) { app.count = 2; app.sel = app.sel.min(1); }
             if window.is_key_pressed(Key::Key3, KeyRepeat::No) { app.count = 3; app.sel = app.sel.min(2); }
             if window.is_key_pressed(Key::Key4, KeyRepeat::No) { app.count = 4; app.sel = app.sel.min(3); }
-            if window.is_key_pressed(Key::Enter, KeyRepeat::No) {
+            if app.rules_menu && window.is_key_pressed(Key::Enter, KeyRepeat::No) {
+                app.rules_menu = false;
+            } else if window.is_key_pressed(Key::Enter, KeyRepeat::No) {
                 let seed = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH).unwrap()
                     .as_nanos() as u64;
@@ -2443,6 +2500,13 @@ fn main() {
                 }
                 if shoutbox_visible(&app) {
                     ui::draw_shoutbox(&mut fb, W, H, &app.net.chat, &app.net.chat_input, app.net.chat_focus, app.time, 0);
+                }
+                if app.rules_menu {
+                    // modal house-rules card on top of the start menu / lobby
+                    // (drawn AFTER its hit test so hover lights up the row)
+                    let rr = rules_menu_rules(&app);
+                    let ih = mpos.map(|(mx, my)| ui::ig::hit(mx, my, &rules_menu_hitctx(&app, app.net.screen == NetScreen::Panel))).unwrap_or(IHit::None);
+                    ui::draw_rules_menu(&mut fb, W, H, &rr, ih, app.time);
                 }
             }
             Some(g) => {
