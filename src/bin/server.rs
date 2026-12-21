@@ -369,6 +369,9 @@ fn begin_game(room: &mut Room) {
             }
         }
     }
+    // the opening toss was rolled inside Game::new under placeholder names;
+    // re-roll now that the seats carry their lobby names
+    game.retoss_opening();
     trim_log(&mut game);
     room.game = Some(game);
     room.started = true;

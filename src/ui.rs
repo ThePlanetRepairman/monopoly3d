@@ -287,11 +287,11 @@ pub mod ig {
     /// the only screen region the 3D board can never intrude into.
     pub const BUY_CARD_H: i64 = 186;
 
-    /// Where the FOR SALE card docks: right panel, just under the player rows.
-    pub fn buy_slot(g: &Game, w: usize, _h: usize) -> (i64, i64, i64, i64) {
-        let ix = (w as i64) - 340 + 12;
-        let iw = 330i64 - 24;
-        (ix, players_bottom_y(g) + 8, iw, BUY_CARD_H)
+    /// Where the FOR SALE card docks: the BOTTOM of the right panel, same
+    /// column/width as the shoutbox. While the card is up the shoutbox
+    /// shifts up above it (shoutbox_rect takes the same shift).
+    pub fn buy_slot(w: usize, h: usize) -> (i64, i64, i64, i64) {
+        (w as i64 - 328, h as i64 - 12 - BUY_CARD_H, 306, BUY_CARD_H)
     }
     pub fn buy_btn(which: usize, card: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
         let (x, y, rw, _) = card;
@@ -663,18 +663,6 @@ fn prop_chip(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, space: usize,
 
 // ================= in-game UI =================
 
-/// Screen y just below the last player card in the right panel. Kept in
-/// sync with the player loop in draw_game_ui (same row formula).
-fn players_bottom_y(g: &Game) -> i64 {
-    let mut y = 10 + 56;
-    for (i, _p) in g.players.iter().enumerate() {
-        let props = g.player_props(i);
-        let chip_rows = if props.is_empty() { 0 } else { (props.len() + 15) / 16 };
-        y += 46 + chip_rows as i64 * 20 + 6;
-    }
-    y
-}
-
 pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
                     my_turn: bool, ihit: IHit, t: f32, shout_bottom: bool, buy_gate: bool) {
     let cur = &g.players[g.current];
@@ -785,12 +773,7 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
         y += chh + 6;
     }
 
-    // ---- current space, or the FOR SALE card docked in its place ----
-    if buy_showing && g.buy_space.is_some() {
-        let rect = ig::buy_slot(g, w, h);
-        draw_buy_popup(fb, w, h, g, g.buy_space.unwrap(), ihit, t, rect);
-        y = rect.1 + rect.3 + 12;
-    } else {
+    // ---- current space ----
     y += 2;
     fill_rect(fb, w, h, ix, y, iw, 2, rgb(70, 90, 130));
     y += 10;
@@ -821,7 +804,6 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
             text_shadow(fb, w, h, ix, y, "OWNER: THE BANK", 1, rgb(150, 160, 180));
         }
     }
-    }
 
     // ---- log (moved here from the left side) ----
     y += 12;
@@ -831,7 +813,13 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
     y += 12;
     // when the shoutbox sits at the bottom of this panel, the log stops
     // above it instead of hiding its newest lines behind the box
-    let log_bottom = if shout_bottom { (h as i64) - 176 - 8 } else { py + ph - 12 };
+    // with the FOR SALE card docked at the panel bottom the log stops above
+    // it (and above the shoutbox, which shifts up out of the card's way)
+    let card_up = buy_showing && g.buy_space.is_some();
+    let log_bottom = if card_up {
+        let cy = (h as i64) - 12 - ig::BUY_CARD_H;
+        if shout_bottom { cy - 8 - 164 - 8 } else { cy - 8 }
+    } else if shout_bottom { (h as i64) - 176 - 8 } else { py + ph - 12 };
     let avail = ((log_bottom - y) / 11).max(0);
     let n = g.log.len().min(avail as usize);
     let max_chars = (iw / 6) as usize;
@@ -845,6 +833,12 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
             rgb(140, 152, 175)
         };
         text_shadow(fb, w, h, ix, y + k as i64 * 11, &shown, 1, col);
+    }
+
+    // ---- FOR SALE card: docked at the very bottom of the right panel ----
+    if card_up {
+        let rect = ig::buy_slot(w, h);
+        draw_buy_popup(fb, w, h, g, g.buy_space.unwrap(), ihit, t, rect);
     }
 
     // ---- END TURN button: the move is resolved, trade/mortgage/build
@@ -1647,22 +1641,23 @@ pub fn draw_net_panel(fb: &mut [u32], w: usize, h: usize, v: &NetPanelView,
 /// Shoutbox geometry: pinned to the BOTTOM of the right panel (the players /
 /// properties / log card), aligned with its inner margin. The game log
 /// shrinks to stay clear of it while it is visible.
-pub fn shoutbox_rect(w: usize, h: usize) -> (i64, i64, i64, i64) {
+pub fn shoutbox_rect(w: usize, h: usize, shift: i64) -> (i64, i64, i64, i64) {
     // right panel: x = w-340 .. w-10 (inner x = w-328, width 306);
-    // panel bottom edge is h-10, so the box ends 2px above it
-    (w as i64 - 328, h as i64 - 176, 306, 164)
+    // panel bottom edge is h-10, so the box ends 2px above it.
+    // `shift` lifts the box while the FOR SALE card docks at the bottom.
+    (w as i64 - 328, h as i64 - 176 - shift, 306, 164)
 }
 
-pub fn in_shoutbox(mx: i64, my: i64, w: usize, h: usize) -> bool {
-    let (x, y, bw, bh) = shoutbox_rect(w, h);
+pub fn in_shoutbox(mx: i64, my: i64, w: usize, h: usize, shift: i64) -> bool {
+    let (x, y, bw, bh) = shoutbox_rect(w, h, shift);
     nr(mx, my, x, y, bw, bh)
 }
 
 /// Draw the shoutbox: last messages plus the input line. `focus` shows the
 /// blinking cursor and the "> " prompt in green.
 pub fn draw_shoutbox(fb: &mut [u32], w: usize, h: usize, msgs: &[(String, String)],
-                     input: &str, focus: bool, t: f32) {
-    let (x, y, bw, bh) = shoutbox_rect(w, h);
+                     input: &str, focus: bool, t: f32, shift: i64) {
+    let (x, y, bw, bh) = shoutbox_rect(w, h, shift);
     let pulse = 0.5 + 0.5 * (t * 2.0).sin();
     let bg = if focus { mix(rgb(12, 18, 34), rgb(16, 34, 26), pulse * 0.5) } else { rgb(10, 14, 26) };
     gloss_rect(fb, w, h, x, y, bw, bh, 10, bg, mix(bg, rgb(0, 0, 0), 0.35),

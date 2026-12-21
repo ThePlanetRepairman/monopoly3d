@@ -544,3 +544,79 @@ async fn buy_decision_stays_with_owner_and_end_turn_passes_the_turn() {
     assert!(joiner_rejected, "joiner was allowed to buy on the host's turn (last_a={:?} last_b={:?})", last_a, last_b);
     assert!(p1_roll_accepted, "joiner's roll was not accepted (the old freeze bug) (last_a={:?} last_b={:?})", last_a, last_b);
 }
+
+/// The opening ritual in a NETWORK game: the server rolls one die for every
+/// player at game start, the highest roller takes the first turn (ties toss
+/// again). The result must travel in the state every client receives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_toss_decides_first_turn_in_network_game() {
+    let port = 30000 + (std::process::id() % 9000);
+    let _server = ServerGuard(std::process::Command::new(env!("CARGO_BIN_EXE_monopoly3d-server"))
+        .args(["--bind", &format!("127.0.0.1:{}", port)])
+        .env("MONOPOLY_SEED", "11")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create("/tmp/srv_e2e4.log").unwrap())
+        .spawn()
+        .unwrap());
+
+    let url = format!("ws://127.0.0.1:{}", port);
+    let (_, _) = loop {
+        match connect_async(&url).await {
+            Ok(x) => break x,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+    let (mut a, _) = connect_async(&url).await.unwrap();
+    a.send(text(&C2S::Host { name: "Host".into(), game: "Toss Room".into() })).await.unwrap();
+    match read_s2c(&mut a).await {
+        Some(S2C::Welcome { .. }) => {}
+        other => panic!("host welcome failed: {}", serde_json::to_string(&other).unwrap()),
+    }
+    let (mut b, _) = connect_async(&url).await.unwrap();
+    b.send(text(&C2S::Join { room: "toss room".into(), name: "Guest".into(), token: None })).await.unwrap();
+    match read_s2c(&mut b).await {
+        Some(S2C::Welcome { seat: 1, .. }) => {}
+        other => panic!("joiner welcome failed: {}", serde_json::to_string(&other).unwrap()),
+    }
+    a.send(text(&C2S::Start)).await.unwrap();
+
+    // first State on both streams must carry the toss
+    let mut first_a: Option<monopoly3d_lib::game::Game> = None;
+    let mut first_b: Option<monopoly3d_lib::game::Game> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while (first_a.is_none() || first_b.is_none())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::select! {
+            m = read_s2c(&mut a) => {
+                if let Some(S2C::State { game }) = m { if first_a.is_none() { first_a = Some(game); } }
+            }
+            m = read_s2c(&mut b) => {
+                if let Some(S2C::State { game }) = m { if first_b.is_none() { first_b = Some(game); } }
+            }
+        }
+    }
+    let g = first_a.expect("host never received a state");
+    let gb = first_b.expect("joiner never received a state");
+    for gg in [&g, &gb] {
+        assert!(gg.log.iter().any(|l| l.starts_with("FIRST TOSS:")),
+            "no opening toss in the state log: {:?}", gg.log);
+        assert!(gg.log.iter().any(|l| l.ends_with("TAKES THE FIRST TURN!")),
+            "no toss winner announced: {:?}", gg.log);
+    }
+    // the winner line must match the highest die of the last (decisive) toss
+    let toss = g.log.iter().rev().find(|l| l.starts_with("FIRST TOSS:") && !l.ends_with("TIE")).unwrap();
+    let mut best = 0u32;
+    let mut winner = String::new();
+    for part in toss.trim_start_matches("FIRST TOSS: ").split(" - ") {
+        let mut it = part.rsplitn(2, ' ');
+        let roll: u32 = it.next().unwrap().parse().unwrap();
+        let name = it.next().unwrap().to_string();
+        if roll > best { best = roll; winner = name; }
+    }
+    let idx = g.players.iter().position(|p| p.name == winner).expect("winner name in players");
+    assert_eq!(g.current, idx, "first turn went to {} but the toss winner was {}",
+        g.players[g.current].name, winner);
+    assert!(g.log.iter().any(|l| l == &format!("{} TAKES THE FIRST TURN!", winner)),
+        "toss winner not announced");
+}

@@ -307,7 +307,7 @@ impl Game {
     /// Deterministic from the game seed - the server runs this for network
     /// games, the client for local games - and the result travels with the
     /// state, so everyone sees the same first player.
-    fn toss_first_turn(&mut self) {
+    pub fn toss_first_turn(&mut self) {
         if self.players.len() < 2 {
             return;
         }
@@ -337,6 +337,15 @@ impl Game {
             self.log(format!("FIRST TOSS: {} - TIE", names.join(" - ")));
             tied = winners;
         }
+    }
+
+    /// Re-run the opening toss after the seats were renamed (the network
+    /// server renames players to their lobby names AFTER Game::new rolled
+    /// the first toss with placeholders): drops the old toss lines and
+    /// rolls again, so the log always shows the real names.
+    pub fn retoss_opening(&mut self) {
+        self.log.retain(|l| !(l.starts_with("FIRST TOSS:") || l.ends_with("TAKES THE FIRST TURN!")));
+        self.toss_first_turn();
     }
 
     pub fn cur(&self) -> &Player { &self.players[self.current] }

@@ -38,6 +38,28 @@ fn snap_positions(g: &Game) -> [usize; 4] {
     v
 }
 
+/// The FOR SALE card's visibility gate. Shared by the layout (docking +
+/// shoutbox shift) and the hit test, so clicks land where the card is
+/// actually drawn. Same conditions as the buy_showing tuple in both paths.
+fn buy_card_up(app: &App) -> bool {
+    let Some(g) = app.game.as_ref() else { return false };
+    let my_seat_turn = !app.net.net_active || g.current == app.net.seat;
+    g.phase == Phase::Buy && g.buy_space.is_some() && !g.cur().is_ai()
+        && my_seat_turn && app.anim.is_none() && app.buy_wait >= BUY_POPUP_DELAY
+}
+
+/// Surface the opening toss at game start: the winner line becomes a top
+/// pill for a few seconds, so the "highest throw" is visible in local AND
+/// network games instead of hiding in the log.
+fn note_toss(app: &mut App) {
+    let Some(g) = app.game.as_ref() else { return };
+    if g.turn_no != 0 { return; }
+    if let Some(line) = g.log.iter().rev().find(|l| l.ends_with("TAKES THE FIRST TURN!")) {
+        app.toss_note = line.clone();
+        app.toss_t = 4.5;
+    }
+}
+
 /// Compare positions before/after a game action and build a walk animation
 /// for whoever moved. Teleports (big card jumps, straight-to-jail) skip it.
 fn make_anim(g: &Game, before: &[usize; 4]) -> Option<MoveAnim> {
@@ -97,6 +119,9 @@ struct App {
     /// walk finished; the BUY card only appears once this reaches
     /// BUY_POPUP_DELAY (reset to 0 while walking or when not buyable).
     buy_wait: f32,
+    /// opening-toss announcement shown as a top pill at game start
+    toss_note: String,
+    toss_t: f32,
     quit: bool,
 }
 
@@ -625,6 +650,7 @@ fn net_enter_game(app: &mut App) {
         app.net.popup = if saved_local { Some(NetPopup::Started) } else { None };
         app.game = Some(g);
         app.anim = None;
+        note_toss(app);
         app.focus = 0.0;
         app.opt_open = false;
         app.mort_menu = false;
@@ -874,6 +900,8 @@ fn net_event(app: &mut App, ev: NetEvent) {
                         app.anim = Some(a);
                     }
                 }
+                // a fresh game arriving over the wire: show its opening toss
+                note_toss(&mut *app);
             } else {
                 n.pending_state = Some(*g);
                 // if the game already started, step straight in
@@ -1309,6 +1337,30 @@ fn screenshot_buy(path: &str) {
     println!("wrote {}", path);
 }
 
+/// Dev tool: one frame of a freshly started game with the opening-toss
+/// winner line surfaced as the top pill (what note_toss does at game start).
+fn screenshot_toss(path: &str) {
+    let lang = std::env::var("MONO_LANG").ok()
+        .and_then(|s| match s.as_str() { "nl" => Some(Language::Dutch), "uk" => Some(Language::British), "de" => Some(Language::German), _ => Some(Language::English) })
+        .unwrap_or_default();
+    let mut g = Game::new_lang([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 4, 4242, lang);
+    // the toss winner line is exactly what note_toss picks up and shows
+    let note = g.log.iter().rev()
+        .find(|l| l.ends_with("TAKES THE FIRST TURN!"))
+        .cloned().unwrap_or_default();
+    let mut scene = Scene::new();
+    scene::set_lang(g.language);
+    scene::build_scene(&mut scene, &g);
+    let cam = Camera::orbit([0.0, 0.0, 0.0], 14.5, 42.0, 28.0);
+    let mut fb = vec![0u32; W * H];
+    let mut zbuf = vec![f32::MAX; W * H];
+    render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
+    ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
+    ui::draw_game_ui(&mut fb, W, H, &g, &note, true, IHit::None, 0.0, true, true);
+    png::write_png(path, W, H, &to_rgb(&fb));
+    println!("wrote {} (pill: '{}')", path, note);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--dump-board") {
@@ -1349,6 +1401,11 @@ fn main() {
         screenshot_buy(&path);
         return;
     }
+    if let Some(pos) = args.iter().position(|a| a == "--toss-shot") {
+        let path = args.get(pos + 1).cloned().unwrap_or_else(|| "toss.png".to_string());
+        screenshot_toss(&path);
+        return;
+    }
 
     let mut app = App {
         count: 2,
@@ -1376,6 +1433,8 @@ fn main() {
         keyq: KeyChars::default(),
         anim: None,
         buy_wait: 0.0,
+        toss_note: String::new(),
+        toss_t: 0.0,
         quit: false,
     };
 
@@ -1441,6 +1500,7 @@ fn main() {
         } else {
             app.buy_wait += dt;
         }
+        app.toss_t = (app.toss_t - dt).max(0.0);
         if let Some((pi, x, z, _)) = moving {
             app.last_move = Some((pi, x, z));
         }
@@ -1588,7 +1648,8 @@ fn main() {
                 app.net.chat_input.clear();
             }
         }
-        let shout_in = mpos.map_or(false, |(mx, my)| ui::in_shoutbox(mx, my, W, H));
+        let shout_shift = if buy_card_up(&app) { ui::ig::BUY_CARD_H + 8 } else { 0 };
+        let shout_in = mpos.map_or(false, |(mx, my)| ui::in_shoutbox(mx, my, W, H, shout_shift));
         if shout_vis && mouse_clicked && shout_in && !app.net.chat_focus {
             app.net.chat_focus = true;
             app.keyq.0.lock().unwrap().clear();
@@ -1719,6 +1780,7 @@ fn main() {
                                 .duration_since(std::time::UNIX_EPOCH).unwrap()
                                 .as_nanos() as u64;
                             app.game = Some(Game::new_lang(app.kinds, app.count, seed, app.lang));
+                            note_toss(&mut app);
                             app.ai_timer = 1.0;
                             app.mort_menu = false;
                             app.opt_open = false;
@@ -1765,6 +1827,7 @@ fn main() {
                     .duration_since(std::time::UNIX_EPOCH).unwrap()
                     .as_nanos() as u64;
                 app.game = Some(Game::new_lang(app.kinds, app.count, seed, app.lang));
+                note_toss(&mut app);
                 app.ai_timer = 1.0;
                 app.mort_menu = false;
                 app.opt_open = false;
@@ -1789,8 +1852,7 @@ fn main() {
                 let my_seat_turn = !app.net.net_active || g.current == app.net.seat;
                 // the buy popup belongs to the player whose turn it is only,
                 // and only after the pawn has stood on the property a beat
-                let human_buy = g.phase == Phase::Buy && !g.cur().is_ai() && my_seat_turn
-                    && !anim_active && app.buy_wait >= BUY_POPUP_DELAY;
+                let human_buy = buy_card_up(&app);
                 let end_show = g.phase == Phase::Roll && g.awaiting_end && !g.cur().is_ai()
                     && my_seat_turn && !anim_active;
                 let tgt = app.trade.target.min(g.players.len() - 1);
@@ -1843,11 +1905,10 @@ fn main() {
                     open_trade_menu(&mut app);
                 }
             }
-            let g = app.game.as_ref().unwrap();
             let hctx = ui::HitCtx {
                 w: W, h: H,
                 buy: buy_showing,
-                buy_rect: ui::ig::buy_slot(g, W, H),
+                buy_rect: ui::ig::buy_slot(W, H),
                 end: end_show,
                 mort: app.mort_menu,
                 mort_rows,
@@ -2053,6 +2114,7 @@ fn main() {
                             if let Some(g) = app.game.as_ref() {
                                 app.game = Some(Game::new_lang(app.kinds, app.count, seed, g.language));
                             }
+                            note_toss(&mut app);
                             app.ai_timer = 1.0;
                             app.mort_menu = false;
                             app.opt_open = false;
@@ -2200,7 +2262,7 @@ fn main() {
                     ui::draw_net_popup(&mut fb, W, H, &view, hov, app.time);
                 }
                 if shoutbox_visible(&app) {
-                    ui::draw_shoutbox(&mut fb, W, H, &app.net.chat, &app.net.chat_input, app.net.chat_focus, app.time);
+                    ui::draw_shoutbox(&mut fb, W, H, &app.net.chat, &app.net.chat_input, app.net.chat_focus, app.time, 0);
                 }
             }
             Some(g) => {
@@ -2221,8 +2283,7 @@ fn main() {
                 // for hover highlighting - same function, same result)
                 let (buy_showing, end_show, mort_rows, game_over, trade_rows) = {
                     let my_seat_turn = !app.net.net_active || g.current == app.net.seat;
-                    let human_buy = g.phase == Phase::Buy && !g.cur().is_ai() && my_seat_turn
-                        && !anim_active && app.buy_wait >= BUY_POPUP_DELAY;
+                    let human_buy = buy_card_up(&app);
                     let end_show = g.phase == Phase::Roll && g.awaiting_end && !g.cur().is_ai()
                         && my_seat_turn && !anim_active;
                     let tgt = app.trade.target.min(g.players.len() - 1);
@@ -2233,7 +2294,7 @@ fn main() {
                      g.phase == Phase::GameOver, tr)
                 };
                 let hctx = ui::HitCtx {
-                    w: W, h: H, buy: buy_showing, buy_rect: ui::ig::buy_slot(g, W, H), end: end_show, mort: app.mort_menu,
+                    w: W, h: H, buy: buy_showing, buy_rect: ui::ig::buy_slot(W, H), end: end_show, mort: app.mort_menu,
                     mort_rows, opt_open: app.opt_open, game_over,
                     trade: app.trade.open, trade_await: app.trade.await_resp, trade_rows,
                     net_popup: app.net.popup.is_some(),
@@ -2252,6 +2313,8 @@ fn main() {
                 let my_turn_net = !app.net.net_active || g.current == app.net.seat;
                 let prompt = if anim_active || buy_showing || app.trade.open || app.net.popup.is_some() {
                     String::new()
+                } else if app.toss_t > 0.0 {
+                    app.toss_note.clone()
                 } else if app.trade.await_resp && app.net.net_active {
                     "TRADE OFFER SENT  -  PRESS T TO WITHDRAW".to_string()
                 } else if app.net.net_active && !my_turn_net {
@@ -2310,7 +2373,8 @@ fn main() {
                     ui::draw_net_strip(&mut fb, W, H, &line, app.time);
                 }
                 if shoutbox_visible(&app) {
-                    ui::draw_shoutbox(&mut fb, W, H, &app.net.chat, &app.net.chat_input, app.net.chat_focus, app.time);
+                    let shout_shift = if buy_card_up(&app) { ui::ig::BUY_CARD_H + 8 } else { 0 };
+                    ui::draw_shoutbox(&mut fb, W, H, &app.net.chat, &app.net.chat_input, app.net.chat_focus, app.time, shout_shift);
                 }
                 if let Some(pt) = app.net.popup_text() {
                     let view = ui::NetPopupView { title: pt.title, line1: &pt.l1, line2: &pt.l2, line3: pt.l3.clone(), buttons: pt.buttons, btn0: pt.b0, btn1: pt.b1 };
