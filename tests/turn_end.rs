@@ -31,8 +31,9 @@ fn buy_holds_the_turn_until_end_turn() {
 
 #[test]
 fn pass_and_doubles_behaviour() {
-    // passing also holds the turn
+    // passing holds the turn - with auctions switched off
     let mut g = Game::new([Kind::Human, Kind::Human, Kind::Ai, Kind::Ai], 2, 7);
+    g.rules.auctions = false;
     g.current = 0; // pin: the toss may have picked player 1
     g.phase = Phase::Buy;
     g.buy_space = Some(3);
@@ -41,6 +42,22 @@ fn pass_and_doubles_behaviour() {
     assert!(g.awaiting_end && g.current == 0);
     g.end_turn();
     assert_eq!(g.current, 1);
+
+    // with the official auction rule on, a decline goes to auction and an
+    // unsold lot hands the interrupted turn back to the decliner
+    let mut g3 = Game::new([Kind::Human, Kind::Human, Kind::Ai, Kind::Ai], 2, 7);
+    g3.current = 0;
+    g3.phase = Phase::Buy;
+    g3.buy_space = Some(3);
+    g3.dice = [2, 5];
+    g3.pass_buy();
+    assert_eq!(g3.phase, Phase::Auction);
+    assert_eq!(g3.auction.as_ref().unwrap().space, 3);
+    let t = g3.auction.as_ref().unwrap().turn;
+    g3.auction_action(t, None); // the only other bidder passes out
+    assert!(g3.auction.is_none(), "unsold lot ends the auction");
+    assert_eq!(g3.phase, Phase::Roll);
+    assert!(g3.awaiting_end && g3.current == 0, "the interrupted turn resumes");
 
     // doubles: the player rolls again, no END TURN in between
     let mut g2 = Game::new([Kind::Human, Kind::Human, Kind::Ai, Kind::Ai], 2, 9);

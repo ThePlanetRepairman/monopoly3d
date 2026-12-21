@@ -39,7 +39,7 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{accept_async_with_config, WebSocketStream};
 
-use monopoly3d_lib::game::{Game, Kind, Phase, BOARD};
+use monopoly3d_lib::game::{Game, Kind, Phase, Rules, BOARD, AUCTION_STEP};
 use monopoly3d_lib::protocol::{sanitize_game, sanitize_name, C2S, GameInfo, S2C};
 
 type Ws = WebSocketStream<TcpStream>;
@@ -141,6 +141,10 @@ struct Room {
     max_players: usize,
     game: Option<Game>,
     started: bool,
+    /// House rules in force for this room (official defaults until a player
+    /// deviates in the lobby rules menu). begin_game copies them onto the
+    /// game so every client sees and the server enforces the same rules.
+    rules: Rules,
     ai_next: Option<tokio::time::Instant>,
     /// A trade offer held until the target seat answers it. Only one at a
     /// time; cleared when the game (re)starts, when it is answered,
@@ -161,7 +165,7 @@ struct Offer {
 
 impl Room {
     fn new(code: String) -> Room {
-        Room { code, host_seat: 0, seats: vec![Seat::empty(); 4], max_players: 2, game: None, started: false, ai_next: None, pending_offer: None }
+        Room { code, host_seat: 0, seats: vec![Seat::empty(); 4], max_players: 2, game: None, started: false, rules: Rules::default(), ai_next: None, pending_offer: None }
     }
     fn broadcast(&self, msg: &S2C) {
         for s in &self.seats {
@@ -177,6 +181,7 @@ impl Room {
             started: self.started,
             host: self.host_seat,
             max_players: self.max_players,
+            rules: self.rules,
         }
     }
 }
@@ -360,6 +365,8 @@ fn begin_game(room: &mut Room) {
         }
     }
     let mut game = Game::new(kinds, count, seed_u64());
+    // the room's house rules travel onto the game itself
+    game.rules = room.rules;
     // humans play under the name they filled out in the network menu -
     // never under the generic "PLAYER n" placeholder
     for i in 0..count {
@@ -632,6 +639,70 @@ async fn handle_message(
                 s.ready = false;
             }
             room.broadcast(&room.lobby_msg());
+        }
+
+        C2S::SetRules { rules } => {
+            let mut rooms = rooms.lock().await;
+            // any seated player may adjust the room's rules before the start
+            let (code, _seat) = match (&conn.room, conn.seat) {
+                (Some(c), Some(s)) => (c.clone(), s),
+                _ => { send(S2C::Err { m: "join a room first".into() }); return; }
+            };
+            let room = match rooms.get_mut(&code) {
+                None => { send(S2C::Err { m: "room gone".into() }); return; }
+                Some(r) => r,
+            };
+            if room.started {
+                send(S2C::Err { m: "game already running - rules are fixed".into() });
+                return;
+            }
+            room.rules = rules;
+            room.broadcast(&room.lobby_msg());
+        }
+
+        C2S::Auction { amount } => {
+            let mut rooms = rooms.lock().await;
+            let (code, seat) = match (&conn.room, conn.seat) {
+                (Some(c), Some(s)) => (c.clone(), s),
+                _ => { send(S2C::Err { m: "join a room first".into() }); return; }
+            };
+            let room = match rooms.get_mut(&code) {
+                None => { send(S2C::Err { m: "room gone".into() }); return; }
+                Some(r) => r,
+            };
+            let game = match room.game.as_mut() {
+                None => { send(S2C::Err { m: "game not started".into() }); return; }
+                Some(g) => g,
+            };
+            // validation: only the seat whose bidding turn it is may act,
+            // bids must beat the high bid by AUCTION_STEP and fit the cash
+            if game.phase != Phase::Auction {
+                send(S2C::Err { m: "no auction running".into() });
+                return;
+            }
+            let (turn, cash) = {
+                let a = game.auction.as_ref().unwrap();
+                (a.turn, game.players[seat].cash)
+            };
+            if turn != seat || !game.players[seat].alive {
+                send(S2C::Err { m: "not your bid turn".into() });
+                return;
+            }
+            if let Some(bid) = amount {
+                let min = game.auction.as_ref().map(|a| if a.high_bid == 0 { AUCTION_STEP } else { a.high_bid + AUCTION_STEP }).unwrap_or(AUCTION_STEP);
+                if bid < min || bid > cash {
+                    send(S2C::Err { m: format!("bid must be at least ${} and within your cash", min) });
+                    return;
+                }
+            }
+            if !game.auction_action(seat, amount) {
+                send(S2C::Err { m: "auction action rejected".into() });
+                return;
+            }
+            trim_log(game);
+            game.seq += 1;
+            let state = game.clone();
+            room.broadcast(&S2C::State { game: state });
         }
 
         C2S::Act { a, space } => {
@@ -971,7 +1042,11 @@ async fn ai_driver(rooms: Rooms) {
                 // can never arrive (AFK players dropped by the idle timeout
                 // are handled by the same path)
                 let cur_gone = room.seats.get(g.current).map(|s| s.tx.is_none()).unwrap_or(false);
-                if g.cur().is_ai() || cur_gone {
+                // during an auction the acting seat is auction.turn, which is
+                // not necessarily g.current: an AI bidder must be driven too
+                let auc_ai = g.phase == Phase::Auction
+                    && g.auction.as_ref().map(|a| g.players[a.turn].is_ai()).unwrap_or(false);
+                if g.cur().is_ai() || cur_gone || auc_ai {
                     let due = room.ai_next.unwrap_or(now);
                     if now >= due {
                         g.ai_next_action();

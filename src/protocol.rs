@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::game::Game;
+use crate::game::{Game, Rules};
 
 /// Sanitise a player name. Shared by the client (so junk never reaches the
 /// wire) and the server (which re-validates anyway, because clients can be
@@ -58,6 +58,13 @@ pub enum C2S {
     StartNow,
     /// Host only: clear a finished game back to the lobby.
     Restart,
+    /// Any seated player, before the start: set the house rules in force
+    /// for this game. The server stores them per room and broadcasts the
+    /// updated lobby, so every client sees the same rules.
+    SetRules { rules: Rules },
+    /// A game action during an auction: `Some(amount)` raises/opens the
+    /// bid, `None` passes out. Validated server-side (turn, bounds, cash).
+    Auction { amount: Option<u32> },
     /// A game action. `a` is one of: roll | jail | buy | pass | build |
     /// mortgage | unmortgage. `space` is used by build / mortgage /
     /// unmortgage.
@@ -94,7 +101,7 @@ pub struct GameInfo {
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum S2C {
     Welcome { room: String, seat: usize, token: String, host: bool },
-    Lobby { seats: Vec<Option<String>>, ready: Vec<bool>, started: bool, host: usize, max_players: usize },
+    Lobby { seats: Vec<Option<String>>, ready: Vec<bool>, started: bool, host: usize, max_players: usize, rules: Rules },
     /// Answer to C2S::List: every game currently hosted on this server.
     Rooms { games: Vec<GameInfo> },
     /// A shoutbox message from another player.

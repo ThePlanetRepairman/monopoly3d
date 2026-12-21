@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
-use crate::game::Game;
+use crate::game::{Game, Rules};
 use crate::protocol::{sanitize_game, sanitize_name, C2S, GameInfo, S2C};
 
 type WsSink = futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, WsMsg>;
@@ -90,6 +90,11 @@ pub enum NetCmd {
     TradeResp { ok: bool },
     /// Withdraw our pending offer.
     TradeCancel,
+    /// House rules for the room (lobby only; the server broadcasts the
+    /// updated lobby back to everybody).
+    SetRules(Rules),
+    /// Auction action for the seat whose turn it is to bid.
+    Auction { amount: Option<u32> },
     /// Shoutbox message; `name` is only used while browsing (seated players
     /// chat under their authoritative seat name).
     Say { msg: String, name: String },
@@ -103,7 +108,7 @@ pub enum NetEvent {
     Connected,
     ConnectFailed(String),
     Welcome { room: String, seat: usize, token: String, host: bool },
-    Lobby { seats: Vec<Option<String>>, ready: Vec<bool>, started: bool, host: usize, max_players: usize },
+    Lobby { seats: Vec<Option<String>>, ready: Vec<bool>, started: bool, host: usize, max_players: usize, rules: Rules },
     Rooms(Vec<GameInfo>),
     /// A shoutbox message from the server.
     Chat(String, String),
@@ -213,6 +218,8 @@ async fn run(
                 let out = match cmd {
                     None => break,
                     Some(NetCmd::Act { a, space }) => C2S::Act { a, space },
+                    Some(NetCmd::SetRules(r)) => C2S::SetRules { rules: r },
+                    Some(NetCmd::Auction { amount }) => C2S::Auction { amount },
                     Some(NetCmd::List) => C2S::List,
                     Some(NetCmd::HostGame { name, game }) => C2S::Host {
                         name: sanitize_name(&name),
@@ -253,7 +260,7 @@ async fn run(
                         if let Ok(s2c) = serde_json::from_str::<S2C>(&t) {
                             let evt = match s2c {
                                 S2C::Welcome { room, seat, token, host } => NetEvent::Welcome { room, seat, token, host },
-                                S2C::Lobby { seats, ready, started, host, max_players } => NetEvent::Lobby { seats, ready, started, host, max_players },
+                                S2C::Lobby { seats, ready, started, host, max_players, rules } => NetEvent::Lobby { seats, ready, started, host, max_players, rules },
                                 S2C::Rooms { games } => NetEvent::Rooms(games),
                                 S2C::Chat { name, msg } => NetEvent::Chat(name, msg),
                                 S2C::TradeOffer { from, give, get, cash_out, cash_in } => NetEvent::TradeOffer { from, give, get, cash_out, cash_in },

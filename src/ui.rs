@@ -2,7 +2,7 @@
 // toolkit (menu_card / gloss_rect / gold brackets) started with the setup menu.
 
 use crate::font;
-use crate::game::{Game, Kind, Phase, PLAYER_COLORS};
+use crate::game::{Game, Kind, Phase, Rules, PLAYER_COLORS};
 use crate::protocol::GameInfo;
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 { ((r as u32) << 16) | ((g as u32) << 8) | b as u32 }
@@ -158,11 +158,12 @@ pub enum Hit {
     Lang(usize),  // 0..3
     Start,
     Net,          // NETWORK button (main menu)
+    Rules,        // HOUSE RULES button (main menu)
 }
 
 /// Lobby panel button ids (shared by draw + hit test).
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum NetPanelAction { Start, StartNow, Ready(bool), Enter, Restart, Close, Disc, Players(usize) }
+pub enum NetPanelAction { Start, StartNow, Ready(bool), Enter, Restart, Close, Disc, Players(usize), Rules }
 
 /// Join-popup button ids.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -183,6 +184,8 @@ pub mod layout {
     pub fn rows_end(count: usize) -> i64 { 296 + count as i64 * 78 }
     pub fn lang(i: usize, count: usize) -> (i64, i64, i64, i64) { (444 + i as i64 * 100, rows_end(count) + 32, 84, 48) }
     pub fn start(count: usize) -> (i64, i64, i64, i64) { (470, rows_end(count) + 96, 340, 56) }
+    // HOUSE RULES button: left of START GAME, same row
+    pub fn rulesbtn(count: usize) -> (i64, i64, i64, i64) { (356, rows_end(count) + 96, 104, 56) }
     // NETWORK button: right of the language chips, same row
     pub fn netbtn(count: usize) -> (i64, i64, i64, i64) { (844, rows_end(count) + 32, 116, 48) }
     // card height so LANGUAGE/START/footer always sit inside the glass card
@@ -204,6 +207,8 @@ pub mod layout {
             let (x, y, w2, h) = lang(i, count);
             if mx >= x && mx < x + w2 && my >= y && my < y + h { return super::Hit::Lang(i); }
         }
+        let (x, y, w2, h) = rulesbtn(count);
+        if mx >= x && mx < x + w2 && my >= y && my < y + h { return super::Hit::Rules; }
         let (x, y, w2, h) = netbtn(count);
         if mx >= x && mx < x + w2 && my >= y && my < y + h { return super::Hit::Net; }
         let (x, y, w2, h) = start(count);
@@ -236,6 +241,10 @@ pub enum IHit {
     TradeReject,       // trade await: partner rejects
     NetPopup(NetPopupAction), // join popup: join / not now
     NetPanel(NetPanelAction), // lobby panel buttons
+    RulesRow(usize),    // house-rules menu: toggle row 0..2
+    RulesDone,          // house-rules menu: DONE
+    AucBid(u32),        // auction panel: bid +amount
+    AucPass,            // auction panel: pass out
 }
 
 /// Everything the in-game hit test needs to know about visible UI.
@@ -258,6 +267,8 @@ pub struct HitCtx {
     pub np_started: bool,  // panel: game started
     pub np_active: bool,   // panel: playing the network game
     pub np_humans: usize,  // panel: humans in lobby
+    pub rules_menu: bool,  // house-rules menu open (modal, topmost)
+    pub auc: bool,         // auction panel docked at the panel bottom
 }
 
 pub mod ig {
@@ -297,6 +308,25 @@ pub mod ig {
         let (x, y, rw, _) = card;
         let bw = (rw - 44) / 2;
         if which == 0 { (x + 16, y + BUY_CARD_H - 58, bw, 44) } else { (x + 28 + bw, y + BUY_CARD_H - 58, bw, 44) }
+    }
+
+    /// House-rules menu (modal card, centered).
+    pub const RULES_ROWS: usize = 3;
+    pub fn rules_card(w: usize, h: usize) -> (i64, i64, i64, i64) { (w as i64 / 2 - 260, h as i64 / 2 - 170, 520, 340) }
+    pub fn rules_row(i: usize, w: usize, h: usize) -> (i64, i64, i64, i64) {
+        let (x, y, _, _) = rules_card(w, h);
+        (x + 24, y + 64 + i as i64 * 64, 472, 52)
+    }
+    pub fn rules_done(w: usize, h: usize) -> (i64, i64, i64, i64) {
+        let (x, y, rw, rh) = rules_card(w, h);
+        (x + rw / 2 - 100, y + rh - 56, 200, 42)
+    }
+
+    /// Auction panel buttons inside the docked card: +10 / +50 / PASS OUT.
+    pub fn auc_btn(which: usize, card: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
+        let (x, y, rw, _) = card;
+        let bw = (rw - 40) / 3;
+        (x + 12 + which as i64 * (bw + 8), y + BUY_CARD_H - 58, bw, 44)
     }
 
     /// END TURN button: big, bottom centre, clear of every other element.
@@ -364,6 +394,16 @@ pub mod ig {
     }
 
     pub fn hit(mx: i64, my: i64, ctx: &HitCtx) -> IHit {
+        if ctx.rules_menu {
+            // modal and topmost: only its own rows / DONE answer
+            for i in 0..RULES_ROWS {
+                let (x, y, rw, rh) = rules_row(i, ctx.w, ctx.h);
+                if inr(mx, my, x, y, rw, rh) { return IHit::RulesRow(i); }
+            }
+            let (x, y, rw, rh) = rules_done(ctx.w, ctx.h);
+            if inr(mx, my, x, y, rw, rh) { return IHit::RulesDone; }
+            return IHit::None;
+        }
         if ctx.net_popup {
             let (x, y, rw, rh) = popup_btn(0, ctx.w, ctx.h);
             if inr(mx, my, x, y, rw, rh) { return IHit::NetPopup(NetPopupAction::Join); }
@@ -394,6 +434,21 @@ pub mod ig {
             let (x, y, rw, rh) = buy_btn(1, ctx.buy_rect);
             if inr(mx, my, x, y, rw, rh) { return IHit::Pass; }
             return IHit::None;
+        }
+        if ctx.auc {
+            // auction panel docks in the same slot as the FOR SALE card;
+            // the buttons answer even when it is not (yet) our turn - the
+            // caller rejects actions for the wrong seat
+            for which in 0..3 {
+                let (x, y, rw, rh) = auc_btn(which, ctx.buy_rect);
+                if inr(mx, my, x, y, rw, rh) {
+                    return match which {
+                        0 => IHit::AucBid(10),
+                        1 => IHit::AucBid(50),
+                        _ => IHit::AucPass,
+                    };
+                }
+            }
         }
         if ctx.mort {
             for i in 0..ctx.mort_rows.min(MORT_MAX_ROWS) {
@@ -607,6 +662,19 @@ pub fn draw_setup(
         }
     }
 
+    // ---------- HOUSE RULES button ----------
+    {
+        let (x, y, w2, h2) = layout::rulesbtn(count);
+        let hov = hover == Hit::Rules;
+        let (top, bot, brd) = if hov {
+            (rgb(88, 110, 158), rgb(38, 50, 80), rgb(160, 190, 240))
+        } else {
+            (rgb(46, 58, 88), rgb(22, 28, 46), rgb(70, 90, 130))
+        };
+        gloss_rect(fb, w, h, x, y, w2, h2, 10, top, bot, brd);
+        text_center_shadow(fb, w, h, x + w2 / 2, y + (h2 - 14) / 2, "RULES", 2, rgb(240, 244, 252));
+    }
+
     // ---------- START button (pulsing) ----------
     {
         let (x, y, w2, h2) = layout::start(count);
@@ -664,7 +732,8 @@ fn prop_chip(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, space: usize,
 // ================= in-game UI =================
 
 pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
-                    my_turn: bool, ihit: IHit, t: f32, shout_bottom: bool, buy_gate: bool) {
+                    my_turn: bool, ihit: IHit, t: f32, shout_bottom: bool, buy_gate: bool,
+                    auc_my: bool) {
     let cur = &g.players[g.current];
     // in a network game the buy popup belongs to the player whose turn it
     // is - everyone else just watches the decision. `buy_gate` carries the
@@ -815,7 +884,8 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
     // above it instead of hiding its newest lines behind the box
     // with the FOR SALE card docked at the panel bottom the log stops above
     // it (and above the shoutbox, which shifts up out of the card's way)
-    let card_up = buy_showing && g.buy_space.is_some();
+    let auc_up = g.phase == Phase::Auction;
+    let card_up = (buy_showing && g.buy_space.is_some()) || auc_up;
     let log_bottom = if card_up {
         let cy = (h as i64) - 12 - ig::BUY_CARD_H;
         if shout_bottom { cy - 8 - 164 - 8 } else { cy - 8 }
@@ -836,9 +906,14 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
     }
 
     // ---- FOR SALE card: docked at the very bottom of the right panel ----
-    if card_up {
+    if buy_showing && g.buy_space.is_some() {
         let rect = ig::buy_slot(w, h);
         draw_buy_popup(fb, w, h, g, g.buy_space.unwrap(), ihit, t, rect);
+    }
+    // ---- AUCTION card: same slot while an auction is running ----
+    if auc_up {
+        let rect = ig::buy_slot(w, h);
+        draw_auction_panel(fb, w, h, g, auc_my, ihit, t, rect);
     }
 
     // ---- END TURN button: the move is resolved, trade/mortgage/build
@@ -852,6 +927,111 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
         let label = "END TURN  [E]";
         let tw = label.len() as i64 * 12;
         text_shadow(fb, w, h, x + (bw - tw) / 2, y + (bh - 16) / 2, label, 2, rgb(255, 246, 205));
+    }
+}
+
+/// One-line summary of the house rules, shown in the lobby.
+pub fn rules_summary(r: &Rules) -> String {
+    format!("RULES:  AUCTIONS {}  |  EXTRA $200 ON GO {}  |  HOUSING {}",
+        if r.auctions { "ON" } else { "OFF" },
+        if r.go_landing_bonus { "ON" } else { "OFF" },
+        if r.unlimited_housing { "UNLIMITED" } else { "BANK LIMIT" })
+}
+
+/// Modal house-rules menu: three toggles + DONE. Drawn over whatever
+/// opened it (the start menu in local play, the lobby panel in net play).
+pub fn draw_rules_menu(fb: &mut [u32], w: usize, h: usize, rules: &Rules, ihit: IHit, t: f32) {
+    dim_screen(fb, w, h, 3, rgb(6, 9, 18));
+    let (x, y, rw, rh) = ig::rules_card(w, h);
+    menu_card(fb, w, h, x, y, rw, rh, "HOUSE RULES", 2);
+    let labels = [
+        "AUCTIONS (OFFICIAL: DECLINED LOTS GO TO AUCTION)",
+        "EXTRA $200 WHEN LANDING EXACTLY ON GO",
+        "UNLIMITED HOUSING (BANK HAS 32 HOUSES / 12 HOTELS)",
+    ];
+    let on = [rules.auctions, rules.go_landing_bonus, rules.unlimited_housing];
+    for i in 0..3 {
+        let (rx, ry, rrw, rrh) = ig::rules_row(i, w, h);
+        let hov = ihit == IHit::RulesRow(i);
+        let (mut top, mut bot) = if on[i] {
+            (rgb(48, 110, 62), rgb(24, 66, 38))
+        } else {
+            (rgb(46, 58, 88), rgb(22, 28, 46))
+        };
+        if hov {
+            top = mix(top, rgb(255, 255, 255), 0.12);
+        }
+        let brd = if on[i] { rgb(140, 230, 160) } else { rgb(70, 90, 130) };
+        gloss_rect(fb, w, h, rx, ry, rrw, rrh, 10, top, bot, brd);
+        text_shadow(fb, w, h, rx + 14, ry + 10, &labels[i], 1, rgb(235, 240, 250));
+        let chip = if on[i] { "ON " } else { "OFF" };
+        let ccol = if on[i] { rgb(150, 250, 170) } else { rgb(150, 160, 185) };
+        text_shadow(fb, w, h, rx + rrw - 66, ry + (rrh - 14) / 2, chip, 2, ccol);
+    }
+    let (dx, dy, dw, dh) = ig::rules_done(w, h);
+    let hov = ihit == IHit::RulesDone;
+    let pulse = 0.5 + 0.5 * (t * 2.4).sin();
+    let top = if hov { rgb(120, 230, 140) } else { mix(rgb(70, 190, 95), rgb(100, 220, 120), pulse * 0.5) };
+    gloss_rect(fb, w, h, dx, dy, dw, dh, 10, top, rgb(20, 110, 55), rgb(200, 255, 210));
+    text_center_shadow(fb, w, h, dx + dw / 2, dy + (dh - 14) / 2, "DONE", 2, rgb(255, 255, 255));
+    text_center_shadow(fb, w, h, x + rw / 2, y + rh - 78,
+        "RULES LOCK IN WHEN THE GAME STARTS", 1, rgb(130, 145, 175));
+}
+
+/// Auction card docked at the very bottom of the right panel (same slot as
+/// the FOR SALE card): the lot, the highest bid, who is bidding and the
+/// bid / pass-out buttons.
+pub fn draw_auction_panel(fb: &mut [u32], w: usize, h: usize, g: &Game, my: bool,
+                          ihit: IHit, t: f32, (x, y, rw, _rh): (i64, i64, i64, i64)) {
+    let a = match &g.auction { Some(a) => a, None => return };
+    let tile = &crate::game::BOARD[a.space];
+    gloss_rect(fb, w, h, x, y, rw, ig::BUY_CARD_H, 12, rgb(52, 40, 24), rgb(26, 20, 12), rgb(240, 190, 110));
+    text_shadow(fb, w, h, x + 14, y + 10, "AUCTION", 2, GOLD);
+    text_shadow(fb, w, h, x + 14, y + 34, tile.name, 2, rgb(245, 235, 215));
+    let bid = if a.high_bid > 0 {
+        format!("HIGHEST BID: {}{}  ({})", g.language.cur(), a.high_bid,
+            a.high_bidder.map(|b| g.players[b].name.clone()).unwrap_or_default())
+    } else {
+        "NO BIDS YET".to_string()
+    };
+    text_shadow(fb, w, h, x + 14, y + 58, &bid, 1, rgb(230, 200, 130));
+    let turn_line = if my {
+        "YOUR TURN - BID OR PASS OUT  [B]/[N]/[P]".to_string()
+    } else {
+        format!("BIDDING: {}", g.players[a.turn].name)
+    };
+    let pulse = 0.5 + 0.5 * (t * 3.0).sin();
+    let col = if my { mix(rgb(150, 250, 170), rgb(255, 255, 255), pulse * 0.4) } else { rgb(150, 165, 195) };
+    text_shadow(fb, w, h, x + 14, y + 74, &turn_line, 1, col);
+    let out_line = if a.out.is_empty() {
+        "NOBODY PASSED OUT YET".to_string()
+    } else {
+        format!("OUT: {}", a.out.iter().map(|&i| g.players[i].name.clone()).collect::<Vec<_>>().join(", "))
+    };
+    text_shadow(fb, w, h, x + 14, y + 90, &out_line, 1, rgb(190, 140, 130));
+    let labels = ["BID +10", "BID +50", "PASS OUT"];
+    for which in 0..3 {
+        let (bx, by, bw, bh) = ig::auc_btn(which, (x, y, rw, ig::BUY_CARD_H));
+        let hov = match which {
+            0 => ihit == IHit::AucBid(10),
+            1 => ihit == IHit::AucBid(50),
+            _ => ihit == IHit::AucPass,
+        };
+        let (top, bot, brd, txt) = if !my {
+            (rgb(40, 46, 62), rgb(24, 28, 40), rgb(70, 80, 100), rgb(120, 130, 150))
+        } else if which == 2 {
+            if hov {
+                (rgb(200, 90, 80), rgb(120, 40, 34), rgb(250, 170, 160), rgb(255, 255, 255))
+            } else {
+                (rgb(150, 60, 52), rgb(90, 30, 26), rgb(220, 140, 130), rgb(240, 220, 215))
+            }
+        } else if hov {
+            (rgb(120, 230, 140), rgb(35, 130, 70), rgb(200, 255, 210), rgb(255, 255, 255))
+        } else {
+            (rgb(60, 160, 90), rgb(28, 96, 50), rgb(150, 230, 175), rgb(240, 255, 245))
+        };
+        gloss_rect(fb, w, h, bx, by, bw, bh, 10, top, bot, brd);
+        text_center_shadow(fb, w, h, bx + bw / 2, by + (bh - 14) / 2, labels[which], 2, txt);
     }
 }
 
@@ -1443,6 +1623,8 @@ pub struct NetPanelView<'a> {
     pub lobby: &'a [Option<String>],
     /// Per-seat ready flags from the server (parallel to lobby seats).
     pub ready: &'a [bool],
+    /// House rules in force for this room (server-authoritative).
+    pub rules: Rules,
 }
 
 pub fn lobby_humans(lobby: &[Option<String>]) -> usize {
@@ -1487,6 +1669,10 @@ pub fn panel_btn_layout(host: bool, started: bool, net_active: bool,
     } else if host {
         v.push((NetPanelAction::Restart, bx, by, bw, bh, true));
     }
+    if !started {
+        // HOUSE RULES: between CLOSE and DISC on the bottom row
+        v.push((NetPanelAction::Rules, x + 215, y + 456, 170, 42, true));
+    }
     v.push((NetPanelAction::Close, x + 40, y + 456, 170, 42, true));
     v.push((NetPanelAction::Disc, x + rw - 210, y + 456, 170, 42, true));
     v
@@ -1506,6 +1692,10 @@ pub fn draw_net_panel(fb: &mut [u32], w: usize, h: usize, v: &NetPanelView,
     menu_card(fb, w, h, x, y, rw, rh, &format!("GAME: {}", v.room), 2);
     let scol = if v.status_err { rgb(250, 130, 120) } else { rgb(170, 220, 180) };
     text_center_shadow(fb, w, h, x + rw / 2, y + 66, v.status, 1, scol);
+    // house rules summary so everybody sees what the host picked
+    // the rules summary sits in the free band between the START/READY
+    // button and the CLOSE/DISCONNECT row (the host hint lives at y+82)
+    text_center_shadow(fb, w, h, x + rw / 2, y + 436, &rules_summary(&v.rules), 1, rgb(150, 175, 210));
     if v.host && !v.started {
         text_center_shadow(fb, w, h, x + rw / 2, y + 82, "YOU ARE THE HOST - START BEGINS WHEN ALL PLAYERS ARE READY",
             1, GOLD);
@@ -1571,6 +1761,13 @@ pub fn draw_net_panel(fb: &mut [u32], w: usize, h: usize, v: &NetPanelView,
         let hovb = hov == Some(a) && en;
         let (top, bot, brd, label, txt) = match a {
             NetPanelAction::Players(_) => continue,
+            NetPanelAction::Rules => {
+                if hovb {
+                    (rgb(88, 110, 158), rgb(38, 50, 80), rgb(160, 190, 240), "RULES", rgb(240, 244, 252))
+                } else {
+                    (rgb(46, 58, 88), rgb(22, 28, 46), rgb(70, 90, 130), "RULES", rgb(180, 190, 210))
+                }
+            }
             NetPanelAction::Start => {
                 // once the host pressed START the button cancels the start
                 let host_wants = v.ready.get(v.host_seat).copied().unwrap_or(false);

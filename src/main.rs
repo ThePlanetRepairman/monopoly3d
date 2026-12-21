@@ -8,7 +8,7 @@ mod render;
 mod scene;
 mod ui;
 
-use game::{BOARD, Game, Kind, Language, Phase};
+use game::{BOARD, Auction, Game, Kind, Language, Phase, Rules};
 use minifb::{Key, KeyRepeat, MouseMode, Window, WindowOptions};
 use render::{Camera, Scene};
 use ui::IHit;
@@ -46,6 +46,59 @@ fn buy_card_up(app: &App) -> bool {
     let my_seat_turn = !app.net.net_active || g.current == app.net.seat;
     g.phase == Phase::Buy && g.buy_space.is_some() && !g.cur().is_ai()
         && my_seat_turn && app.anim.is_none() && app.buy_wait >= BUY_POPUP_DELAY
+}
+
+/// An auction is running: the auction card docks where the FOR SALE card
+/// docks, so the shoutbox shifts up the same way.
+fn auc_up(app: &App) -> bool {
+    app.game.as_ref().map(|g| g.phase == Phase::Auction).unwrap_or(false)
+}
+
+/// May the local player act in the running auction?
+fn auc_my_turn(app: &App) -> bool {
+    let Some(g) = app.game.as_ref() else { return false };
+    let Some(a) = g.auction.as_ref() else { return false };
+    if app.net.net_active { a.turn == app.net.seat } else { g.players[a.turn].kind == Kind::Human }
+}
+
+/// Bid amount for a +step button: open at the step, otherwise raise over it.
+fn auc_bid_amount(g: &Game, step: u32) -> u32 {
+    let base = g.auction.as_ref().map(|a| a.high_bid).unwrap_or(0);
+    if base == 0 { step } else { base + step }
+}
+
+/// One auction intention: sent to the server in net games, applied to the
+/// local game otherwise. The server / engine re-validates everything.
+fn auc_act(app: &mut App, amount: Option<u32>) {
+    if !auc_my_turn(app) || app.anim.is_some() { return; }
+    if app.net.net_active {
+        net_send(app, NetCmd::Auction { amount });
+    } else if let Some(g) = app.game.as_mut() {
+        if let Some(a) = g.auction.as_ref() {
+            g.auction_action(a.turn, amount);
+        }
+    }
+}
+
+/// Flip one house-rule toggle. In a joined net lobby the room's rules are
+/// server-authoritative: ask the server, it broadcasts the new lobby to
+/// everybody. Otherwise the toggle edits the local start-menu rules.
+fn toggle_rules(app: &mut App, row: usize) {
+    if app.net.connected && !app.net.room.is_empty() && !app.net.net_active {
+        let mut r = app.net.rules;
+        match row {
+            0 => r.auctions = !r.auctions,
+            1 => r.go_landing_bonus = !r.go_landing_bonus,
+            _ => r.unlimited_housing = !r.unlimited_housing,
+        }
+        net_send(app, NetCmd::SetRules(r));
+    } else {
+        match row {
+            0 => app.rules.auctions = !app.rules.auctions,
+            1 => app.rules.go_landing_bonus = !app.rules.go_landing_bonus,
+            _ => app.rules.unlimited_housing = !app.rules.unlimited_housing,
+        }
+    }
 }
 
 /// Surface the opening toss at game start: the winner line becomes a top
@@ -109,6 +162,11 @@ struct App {
     mort_menu: bool,
     mort_sel: usize,
     opt_open: bool,
+    /// House rules for LOCAL games (set via the RULES button / menu).
+    /// Network games take their rules from the server room instead.
+    rules: Rules,
+    /// House-rules menu open (local start menu or net lobby).
+    rules_menu: bool,
     trade: TradeState,
     net: NetState,
     /// A local game paused because the network game took over.
@@ -382,6 +440,8 @@ struct NetState {
     game: String,
     focus: Option<usize>,
     max_players: usize,
+    /// House rules in force for the hosted/joined room (server-authoritative).
+    rules: Rules,
     // connection
     client: Option<NetClient>,
     connecting: bool,
@@ -428,6 +488,7 @@ impl NetState {
             game: String::new(),
             focus: None,
             max_players: 2,
+            rules: Rules::default(),
             client: None,
             connecting: false,
             connected: false,
@@ -576,6 +637,7 @@ fn net_panel_view(app: &App) -> ui::NetPanelView<'_> {
         status_err: app.net.status_err,
         lobby: &app.net.lobby,
         ready: &app.net.ready,
+        rules: app.net.rules,
     }
 }
 
@@ -609,6 +671,7 @@ fn net_panel_action(app: &mut App, a: ui::NetPanelAction) {
         ui::NetPanelAction::Ready(false) => {}
         ui::NetPanelAction::Enter => net_enter_game(app),
         ui::NetPanelAction::Restart => net_send(app, NetCmd::Restart),
+        ui::NetPanelAction::Rules => { app.rules_menu = true; }
         ui::NetPanelAction::Players(n) => net_send(app, NetCmd::Players(n)),
         ui::NetPanelAction::Close => { app.net.screen = NetScreen::Off; }
         ui::NetPanelAction::Disc => net_disconnect(app),
@@ -852,11 +915,12 @@ fn net_event(app: &mut App, ev: NetEvent) {
                 format!("JOINED '{}' AS SEAT {}", n.room, seat + 1)
             };
         }
-        NetEvent::Lobby { seats, ready, started, host, max_players } => {
+        NetEvent::Lobby { seats, ready, started, host, max_players, rules } => {
             n.prev_lobby = std::mem::replace(&mut n.lobby, seats.clone());
             n.ready = ready;
             n.host_seat = host;
             n.max_players = max_players;
+            n.rules = rules;
             let humans = seats.iter().filter(|s| s.is_some()).count();
             let new_names: Vec<String> = seats.iter().enumerate()
                 .filter(|(i, s)| s.is_some() && n.prev_lobby.get(*i).map_or(true, |p| p.is_none()))
@@ -1040,6 +1104,10 @@ fn prompt_for(g: &Game, my_turn: bool) -> String {
     }
     let human = !g.cur().is_ai();
     match g.phase {
+        Phase::Auction => {
+            let t = g.auction.as_ref().map(|a| a.turn).unwrap_or(g.current);
+            format!("AUCTION - {} IS BIDDING...", g.players[t].name)
+        }
         Phase::Buy => {
             if !human { "COMPUTER IS DECIDING...".to_string() }
             else if my_turn { "CHOOSE BUY OR PASS".to_string() }
@@ -1167,6 +1235,7 @@ fn net_shots(prefix: &str) {
             status_err: false,
             lobby: &lobby,
             ready: &ready,
+            rules: Rules::default(),
         };
         ui::draw_net_panel(&mut fb, W, H, &view, Some(ui::NetPanelAction::Start), 0.35);
         png::write_png(&format!("{}_panel.png", prefix), W, H, &to_rgb(&fb));
@@ -1220,7 +1289,7 @@ fn net_shots(prefix: &str) {
         render::render(&mut fb, &mut zbuf, &cam2, &scene2, scene::board_textures(), W, H);
         ui::draw_board_labels(&mut fb, W, H, &g, &cam2, None);
         let prompt = prompt_for(&g, true);
-        ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true);
+        ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false);
         ui::draw_net_strip(&mut fb, W, H, "NETWORK: 'FRIDAY NIGHT' - WAITING FOR PLAYERS (2/3)", 0.35);
         png::write_png(&format!("{}_strip.png", prefix), W, H, &to_rgb(&fb));
     }
@@ -1301,7 +1370,7 @@ fn screenshot(path: &str) {
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
     let prompt = prompt_for(&g, true);
-    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true);
+    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false);
 
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {}", path);
@@ -1332,9 +1401,65 @@ fn screenshot_buy(path: &str) {
     let mut zbuf = vec![f32::MAX; W * H];
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
-    ui::draw_game_ui(&mut fb, W, H, &g, "", true, IHit::None, 0.0, true, true);
+    ui::draw_game_ui(&mut fb, W, H, &g, "", true, IHit::None, 0.0, true, true, false);
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {}", path);
+}
+
+/// Offscreen renders for the house-rules menu and the auction panel:
+/// --rules-shot base.png writes base_menu.png / base_lobby.png /
+/// base_auction.png next to the given path.
+fn screenshot_rules(path: &str) {
+    let kinds = [Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai];
+    let cam = Camera::orbit([0.0, 0.0, 0.0], 15.0, 42.0, 24.0);
+    let mut scene = Scene::new();
+    let mut g = Game::new(kinds, 3, 4242);
+    for _ in 0..12 { g.ai_next_action(); }
+    scene::set_lang(g.language);
+    scene::build_scene(&mut scene, &g);
+    let prefix = path.trim_end_matches(".png");
+
+    // 1) start menu with the house-rules menu open over it
+    {
+        let mut fb = vec![0u32; W * H];
+        let mut zbuf = vec![f32::MAX; W * H];
+        render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
+        ui::draw_setup(&mut fb, W, H, 3, &kinds, 0, g.language, ui::Hit::None, 0.35, true);
+        ui::draw_rules_menu(&mut fb, W, H, &Rules::default(), IHit::None, 0.35);
+        png::write_png(&format!("{}_menu.png", prefix), W, H, &to_rgb(&fb));
+    }
+    // 2) lobby panel with the RULES button and the live rules summary
+    {
+        let mut fb = vec![0u32; W * H];
+        let mut zbuf = vec![f32::MAX; W * H];
+        render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
+        ui::draw_setup(&mut fb, W, H, 3, &kinds, 0, g.language, ui::Hit::None, 0.35, true);
+        let lobby = [Some("GUEST".to_string()), Some("ANNA".to_string()), None, None];
+        let ready = [true, false, false, false];
+        let rules = Rules { auctions: true, go_landing_bonus: true, unlimited_housing: false };
+        let view = ui::NetPanelView {
+            room: "Friday Night", seat: 0, host_seat: 0, host: true, started: false,
+            max_players: 3, net_active: false, status: "WAITING FOR PLAYERS", status_err: false,
+            lobby: &lobby, ready: &ready, rules,
+        };
+        ui::draw_net_panel(&mut fb, W, H, &view, Some(ui::NetPanelAction::Rules), 0.35);
+        png::write_png(&format!("{}_lobby.png", prefix), W, H, &to_rgb(&fb));
+    }
+    // 3) in-game: the auction card docked in the right panel
+    {
+        g.phase = Phase::Auction;
+        g.auction = Some(Auction { space: 1, high_bid: 40, high_bidder: Some(1), turn: 0, out: vec![2] });
+        let mut scene2 = Scene::new();
+        scene::set_lang(g.language);
+        scene::build_scene(&mut scene2, &g);
+        let mut fb = vec![0u32; W * H];
+        let mut zbuf = vec![f32::MAX; W * H];
+        render::render(&mut fb, &mut zbuf, &cam, &scene2, scene::board_textures(), W, H);
+        ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
+        ui::draw_game_ui(&mut fb, W, H, &g, "", true, IHit::AucBid(10), 0.35, false, false, true);
+        png::write_png(&format!("{}_auction.png", prefix), W, H, &to_rgb(&fb));
+    }
+    println!("wrote {}_menu.png / {}_lobby.png / {}_auction.png", prefix, prefix, prefix);
 }
 
 /// Dev tool: one frame of a freshly started game with the opening-toss
@@ -1356,7 +1481,7 @@ fn screenshot_toss(path: &str) {
     let mut zbuf = vec![f32::MAX; W * H];
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
-    ui::draw_game_ui(&mut fb, W, H, &g, &note, true, IHit::None, 0.0, true, true);
+    ui::draw_game_ui(&mut fb, W, H, &g, &note, true, IHit::None, 0.0, true, true, false);
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {} (pill: '{}')", path, note);
 }
@@ -1406,6 +1531,11 @@ fn main() {
         screenshot_toss(&path);
         return;
     }
+    if let Some(pos) = args.iter().position(|a| a == "--rules-shot") {
+        let path = args.get(pos + 1).cloned().unwrap_or_else(|| "rules.png".to_string());
+        screenshot_rules(&path);
+        return;
+    }
 
     let mut app = App {
         count: 2,
@@ -1426,6 +1556,8 @@ fn main() {
 
         mort_menu: false,
         mort_sel: 0,
+        rules: Rules::default(),
+        rules_menu: false,
         opt_open: false,
         trade: TradeState::fresh(),
         net: NetState::fresh(),
@@ -1564,6 +1696,20 @@ fn main() {
                                 net_send(&mut app, NetCmd::Act { a: "pass".into(), space: None });
                             }
                         }
+                        Phase::Auction => {
+                            // on the bidder's turn: B +10, N +50, P pass out
+                            if window.is_key_pressed(Key::B, KeyRepeat::No) {
+                                let amt = app.game.as_ref().map(|g| auc_bid_amount(g, 10));
+                                if let Some(a) = amt { auc_act(&mut app, Some(a)); }
+                            }
+                            if window.is_key_pressed(Key::N, KeyRepeat::No) {
+                                let amt = app.game.as_ref().map(|g| auc_bid_amount(g, 50));
+                                if let Some(a) = amt { auc_act(&mut app, Some(a)); }
+                            }
+                            if window.is_key_pressed(Key::P, KeyRepeat::No) {
+                                auc_act(&mut app, None);
+                            }
+                        }
                         _ => {}
                     }
                     if window.is_key_pressed(Key::H, KeyRepeat::No) {
@@ -1602,6 +1748,19 @@ fn main() {
                             }
                             if window.is_key_pressed(Key::P, KeyRepeat::No) {
                                 app.game.as_mut().unwrap().pass_buy();
+                            }
+                        }
+                        Phase::Auction => {
+                            if window.is_key_pressed(Key::B, KeyRepeat::No) {
+                                let amt = app.game.as_ref().map(|g| auc_bid_amount(g, 10));
+                                if let Some(a) = amt { auc_act(&mut app, Some(a)); }
+                            }
+                            if window.is_key_pressed(Key::N, KeyRepeat::No) {
+                                let amt = app.game.as_ref().map(|g| auc_bid_amount(g, 50));
+                                if let Some(a) = amt { auc_act(&mut app, Some(a)); }
+                            }
+                            if window.is_key_pressed(Key::P, KeyRepeat::No) {
+                                auc_act(&mut app, None);
                             }
                         }
                         _ => {}
@@ -1648,7 +1807,7 @@ fn main() {
                 app.net.chat_input.clear();
             }
         }
-        let shout_shift = if buy_card_up(&app) { ui::ig::BUY_CARD_H + 8 } else { 0 };
+        let shout_shift = if buy_card_up(&app) || auc_up(&app) { ui::ig::BUY_CARD_H + 8 } else { 0 };
         let shout_in = mpos.map_or(false, |(mx, my)| ui::in_shoutbox(mx, my, W, H, shout_shift));
         if shout_vis && mouse_clicked && shout_in && !app.net.chat_focus {
             app.net.chat_focus = true;
@@ -1775,11 +1934,13 @@ fn main() {
                             else { app.net.screen = NetScreen::Menu; }
                             app.net.focus = None;
                         }
+                        ui::Hit::Rules => { app.rules_menu = true; }
                         ui::Hit::Start => {
                             let seed = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH).unwrap()
                                 .as_nanos() as u64;
                             app.game = Some(Game::new_lang(app.kinds, app.count, seed, app.lang));
+                            app.game.as_mut().unwrap().rules = app.rules;
                             note_toss(&mut app);
                             app.ai_timer = 1.0;
                             app.mort_menu = false;
@@ -1827,6 +1988,7 @@ fn main() {
                     .duration_since(std::time::UNIX_EPOCH).unwrap()
                     .as_nanos() as u64;
                 app.game = Some(Game::new_lang(app.kinds, app.count, seed, app.lang));
+                app.game.as_mut().unwrap().rules = app.rules;
                 note_toss(&mut app);
                 app.ai_timer = 1.0;
                 app.mort_menu = false;
@@ -1847,7 +2009,7 @@ fn main() {
 
             // ---- in-game menus (options / trade / mortgage) ----
             // hit-test context for everything visible in-game
-            let (buy_showing, end_show, mort_rows, game_over, trade_rows) = {
+            let (buy_showing, end_show, mort_rows, game_over, trade_rows, auc_showing) = {
                 let g = app.game.as_ref().unwrap();
                 let my_seat_turn = !app.net.net_active || g.current == app.net.seat;
                 // the buy popup belongs to the player whose turn it is only,
@@ -1859,8 +2021,9 @@ fn main() {
                 let tr = if app.trade.open {
                     g.player_props(g.current).len().max(g.player_props(tgt).len())
                 } else { 0 };
+                let auc_showing = g.phase == Phase::Auction;
                 (human_buy && g.buy_space.is_some(), end_show, g.player_props(g.current).len(),
-                 g.phase == Phase::GameOver, tr)
+                 g.phase == Phase::GameOver, tr, auc_showing)
             };
             // popup over the game: kind-aware; passive notices dismiss on
             // any key, Y/N answer the interactive ones
@@ -1886,6 +2049,13 @@ fn main() {
                         }
                     }
                 }
+            }
+            // the house-rules menu closes with Escape / Enter like other menus
+            if app.rules_menu
+                && (window.is_key_pressed(Key::Escape, KeyRepeat::No)
+                    || window.is_key_pressed(Key::Enter, KeyRepeat::No))
+            {
+                app.rules_menu = false;
             }
             if app.net.popup.is_none() && window.is_key_pressed(Key::Tab, KeyRepeat::No) {
                 app.opt_open = !app.opt_open;
@@ -1919,6 +2089,8 @@ fn main() {
                 trade_rows,
                 net_popup: app.net.popup.is_some(),
                 net_panel: app.net.screen == NetScreen::Panel,
+                rules_menu: app.rules_menu,
+                auc: auc_showing,
                 np_host: app.net.host,
                 np_started: app.net.started,
                 np_active: app.net.net_active,
@@ -2104,6 +2276,13 @@ fn main() {
                         }
                     }
                     IHit::NetPanel(a) => net_panel_action(&mut app, a),
+                    IHit::RulesRow(i) => toggle_rules(&mut app, i),
+                    IHit::RulesDone => { app.rules_menu = false; }
+                    IHit::AucBid(step) => {
+                        let amt = app.game.as_ref().map(|g| auc_bid_amount(g, step));
+                        if let Some(a) = amt { auc_act(&mut app, Some(a)); }
+                    }
+                    IHit::AucPass => auc_act(&mut app, None),
                     IHit::GoNew => {
                         if app.net.net_active {
                             if let Some(g) = app.game.as_mut() { g.log("NETWORK GAME: THE HOST CAN RESTART VIA OPTIONS > NETWORK".to_string()); }
@@ -2113,6 +2292,7 @@ fn main() {
                                 .as_nanos() as u64;
                             if let Some(g) = app.game.as_ref() {
                                 app.game = Some(Game::new_lang(app.kinds, app.count, seed, g.language));
+                                app.game.as_mut().unwrap().rules = app.rules;
                             }
                             note_toss(&mut app);
                             app.ai_timer = 1.0;
@@ -2281,7 +2461,7 @@ fn main() {
 
                 // hit state for the UI (computed above for clicks; recompute
                 // for hover highlighting - same function, same result)
-                let (buy_showing, end_show, mort_rows, game_over, trade_rows) = {
+                let (buy_showing, end_show, mort_rows, game_over, trade_rows, auc_showing) = {
                     let my_seat_turn = !app.net.net_active || g.current == app.net.seat;
                     let human_buy = buy_card_up(&app);
                     let end_show = g.phase == Phase::Roll && g.awaiting_end && !g.cur().is_ai()
@@ -2290,8 +2470,9 @@ fn main() {
                     let tr = if app.trade.open {
                         g.player_props(g.current).len().max(g.player_props(tgt).len())
                     } else { 0 };
+                    let auc_showing = g.phase == Phase::Auction;
                     (human_buy && g.buy_space.is_some(), end_show, g.player_props(g.current).len(),
-                     g.phase == Phase::GameOver, tr)
+                     g.phase == Phase::GameOver, tr, auc_showing)
                 };
                 let hctx = ui::HitCtx {
                     w: W, h: H, buy: buy_showing, buy_rect: ui::ig::buy_slot(W, H), end: end_show, mort: app.mort_menu,
@@ -2299,6 +2480,8 @@ fn main() {
                     trade: app.trade.open, trade_await: app.trade.await_resp, trade_rows,
                     net_popup: app.net.popup.is_some(),
                     net_panel: app.net.screen == NetScreen::Panel,
+                    rules_menu: app.rules_menu,
+                    auc: auc_showing,
                     np_host: app.net.host,
                     np_started: app.net.started,
                     np_active: app.net.net_active,
@@ -2315,6 +2498,13 @@ fn main() {
                     String::new()
                 } else if app.toss_t > 0.0 {
                     app.toss_note.clone()
+                } else if g.phase == Phase::Auction {
+                    if auc_my_turn(&app) {
+                        "AUCTION:  BID [B]/[N]  OR  PASS OUT [P]".to_string()
+                    } else {
+                        let t = g.auction.as_ref().map(|a| a.turn).unwrap_or(0);
+                        format!("AUCTION RUNNING - {} IS BIDDING...", g.players[t].name)
+                    }
                 } else if app.trade.await_resp && app.net.net_active {
                     "TRADE OFFER SENT  -  PRESS T TO WITHDRAW".to_string()
                 } else if app.net.net_active && !my_turn_net {
@@ -2323,7 +2513,8 @@ fn main() {
                 } else {
                     prompt_for(g, my_turn_net)
                 };
-                ui::draw_game_ui(&mut fb, W, H, g, &prompt, my_turn_net, ihit, app.time, shoutbox_visible(&app), buy_showing);
+                ui::draw_game_ui(&mut fb, W, H, g, &prompt, my_turn_net, ihit, app.time, shoutbox_visible(&app), buy_showing,
+                    auc_showing && auc_my_turn(&app));
                 ui::draw_options_pill(&mut fb, W, H, app.opt_open, ihit);
                 if app.opt_open {
                     ui::draw_options_menu(&mut fb, W, H,
@@ -2373,7 +2564,7 @@ fn main() {
                     ui::draw_net_strip(&mut fb, W, H, &line, app.time);
                 }
                 if shoutbox_visible(&app) {
-                    let shout_shift = if buy_card_up(&app) { ui::ig::BUY_CARD_H + 8 } else { 0 };
+                    let shout_shift = if buy_card_up(&app) || auc_up(&app) { ui::ig::BUY_CARD_H + 8 } else { 0 };
                     ui::draw_shoutbox(&mut fb, W, H, &app.net.chat, &app.net.chat_input, app.net.chat_focus, app.time, shout_shift);
                 }
                 if let Some(pt) = app.net.popup_text() {

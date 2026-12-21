@@ -134,7 +134,7 @@ pub const PLAYER_COLORS: [(u8, u8, u8); 4] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
-pub enum Phase { Roll, Buy, GameOver }
+pub enum Phase { Roll, Buy, Auction, GameOver }
 
 // ---------- cards ----------
 
@@ -230,6 +230,13 @@ pub struct Game {
     pub awaiting_end: bool,
     pub mortgaged: Vec<bool>,  // per space: true if mortgaged
     pub language: Language,
+    /// House rules in force for this game (official defaults; the lobby /
+    /// start menu can deviate). Server-authoritative in net games.
+    #[serde(default)]
+    pub rules: Rules,
+    /// The auction currently running, if any (Phase::Auction).
+    #[serde(default)]
+    pub auction: Option<Auction>,
     #[serde(skip, default = "seed_rng")]
     rng: Rng,
 }
@@ -296,6 +303,8 @@ impl Game {
             awaiting_end: false,
             mortgaged: vec![false; 40],
             language: lang,
+            rules: Rules::default(),
+            auction: None,
             rng: Rng(seed | 1),
         };
         g.toss_first_turn();
@@ -367,6 +376,17 @@ impl Game {
         any
     }
 
+    /// Houses currently standing on the board (a hotel returns its four
+    /// houses to the bank, so hotels do not count here).
+    pub fn houses_built(&self) -> u32 {
+        self.houses.iter().map(|&h| if h == 4 { 0 } else { h as u32 }).sum()
+    }
+
+    /// Hotels currently standing on the board.
+    pub fn hotels_built(&self) -> u32 {
+        self.houses.iter().filter(|&&h| h == 4).count() as u32
+    }
+
     pub fn can_build(&self, p: usize, space: usize) -> bool {
         let t = &BOARD[space];
         if t.kind != TileKind::Property { return false; }
@@ -375,6 +395,12 @@ impl Game {
         if !self.group_complete(p, g) { return false; }
         let h = self.houses[space];
         if h >= 4 { return false; }
+        // official bank supply: 32 houses / 12 hotels, unless the house
+        // rule "unlimited housing" is on
+        if !self.rules.unlimited_housing {
+            if h < 3 && self.houses_built() >= HOUSE_SUPPLY { return false; }
+            if h == 3 && self.hotels_built() >= HOTEL_SUPPLY { return false; }
+        }
         // even-build rule: no property in group may have more than +1 houses
         for i in 0..40 {
             if BOARD[i].group == Some(g) && self.houses[i] > h + 1 { return false; }
@@ -397,6 +423,17 @@ impl Game {
 
     pub fn build_house(&mut self, p: usize, space: usize) -> bool {
         let cost = BOARD[space].house_cost;
+        if !self.rules.unlimited_housing {
+            let h = self.houses[space];
+            if h < 3 && self.houses_built() >= HOUSE_SUPPLY {
+                self.log("BANK HAS NO HOUSES LEFT TO SELL".to_string());
+                return false;
+            }
+            if h == 3 && self.hotels_built() >= HOTEL_SUPPLY {
+                self.log("BANK HAS NO HOTELS LEFT TO SELL".to_string());
+                return false;
+            }
+        }
         if !self.can_build(p, space) || self.players[p].cash < cost { return false; }
         self.players[p].cash -= cost;
         self.houses[space] += 1;
@@ -669,6 +706,8 @@ impl Game {
     pub fn roll(&mut self) {
         // while END TURN is pending the player must end first - no second roll
         if self.awaiting_end { return; }
+        // no rolling while a buy decision or an auction is open
+        if self.phase == Phase::Buy || self.phase == Phase::Auction || self.phase == Phase::GameOver { return; }
         let p = self.current;
         let in_jail = self.players[p].in_jail;
         let [a, b] = self.roll_dice();
@@ -717,7 +756,7 @@ impl Game {
 
     fn after_move(&mut self, dbl: bool) {
         // if phase changed to Buy, stop here (waiting for decision)
-        if self.phase == Phase::Buy || self.phase == Phase::GameOver { return; }
+        if self.phase == Phase::Buy || self.phase == Phase::Auction || self.phase == Phase::GameOver { return; }
         let p = self.current;
         // went bankrupt while resolving the tile (tax, rent, card): the turn
         // must never wait for a dead player - hand over immediately, which
@@ -828,7 +867,15 @@ impl Game {
         let space = self.players[p].pos;
         let t = &BOARD[space];
         match t.kind {
-            TileKind::Go | TileKind::Jail | TileKind::FreeParking => {}
+            TileKind::Go => {
+                // the normal pass-GO salary is paid by move_player on the
+                // wrap; the house rule adds an EXTRA $200 for landing on it
+                if self.rules.go_landing_bonus {
+                    self.players[p].cash += 200;
+                    self.log(format!("{} LANDS ON GO: EXTRA $200!", self.players[p].name));
+                }
+            }
+            TileKind::Jail | TileKind::FreeParking => {}
             TileKind::Tax => {
                 if self.pay(p, None, t.price, t.name.to_lowercase().as_str()) { self.bankrupt_end(p); }
             }
@@ -845,6 +892,10 @@ impl Game {
                                     self.buy_at(p, space);
                                 } else {
                                     self.log(format!("{} DECIDES NOT TO BUY {}", self.players[p].name, t.name));
+                                    // official rules: a declined property is auctioned
+                                    if self.rules.auctions {
+                                        self.start_auction(space);
+                                    }
                                 }
                             } else {
                                 self.phase = Phase::Buy;
@@ -904,11 +955,113 @@ impl Game {
     }
 
     pub fn pass_buy(&mut self) {
-        self.buy_space = None;
+        let space = self.buy_space.take();
         self.log("PLAYER DECIDES TO PASS.".to_string());
+        // official rules: declining to buy sends the property to auction
+        // (unless the table agreed on "no auctions")
+        if self.rules.auctions {
+            if let Some(s) = space {
+                if self.owner[s].is_none() {
+                    self.start_auction(s);
+                    return;
+                }
+            }
+        }
         self.phase = Phase::Roll;
         let dbl = self.dice[0] == self.dice[1];
         self.after_move(dbl);
+    }
+
+    /// Start an auction for `space`: bidding opens one seat left of the
+    /// current player and cycles; everybody (including the decliner) may
+    /// bid or pass out.
+    pub fn start_auction(&mut self, space: usize) {
+        self.phase = Phase::Auction;
+        let turn = self.next_alive_after(self.current);
+        self.auction = Some(Auction { space, high_bid: 0, high_bidder: None, turn, out: Vec::new() });
+        self.log(format!("AUCTION: {} GOES UNDER THE HAMMER!", BOARD[space].name));
+    }
+
+    fn next_alive_after(&self, p: usize) -> usize {
+        let n = self.players.len();
+        for i in 1..=n {
+            let s = (p + i) % n;
+            if self.players[s].alive { return s; }
+        }
+        p
+    }
+
+    /// One auction turn: `Some(bid)` raises (or opens) the bid, `None`
+    /// passes out. Only the seat whose turn it is may act, bids must beat
+    /// the high bid by AUCTION_STEP and never exceed the bidder's cash.
+    /// Returns false when the action was illegal.
+    pub fn auction_action(&mut self, p: usize, amount: Option<u32>) -> bool {
+        let Some(mut a) = self.auction.clone() else { return false };
+        if self.phase != Phase::Auction { return false; }
+        if a.turn != p || !self.players[p].alive || a.out.contains(&p) { return false; }
+        if let Some(bid) = amount {
+            let min = if a.high_bid == 0 { AUCTION_STEP } else { a.high_bid + AUCTION_STEP };
+            if bid < min || bid > self.players[p].cash { return false; }
+            a.high_bid = bid;
+            a.high_bidder = Some(p);
+            self.log(format!("{} BIDS ${} ON {}", self.players[p].name, bid, BOARD[a.space].name));
+        } else {
+            a.out.push(p);
+            self.log(format!("{} PASSES OUT OF THE AUCTION", self.players[p].name));
+        }
+        let remaining: Vec<usize> = (0..self.players.len())
+            .filter(|&i| self.players[i].alive && !a.out.contains(&i)).collect();
+        if remaining.len() <= 1 {
+            self.finish_auction(&a);
+            return true;
+        }
+        let mut nxt = self.next_alive_after(a.turn);
+        // cycle through the players who did not pass out
+        while remaining.contains(&nxt) == false { nxt = self.next_alive_after(nxt); }
+        // turn back around to the highest bidder: nobody wants to raise more
+        if Some(nxt) == a.high_bidder {
+            self.finish_auction(&a);
+            return true;
+        }
+        a.turn = nxt;
+        self.auction = Some(a);
+        true
+    }
+
+    /// Close the auction: the highest bidder pays the bank and takes the
+    /// title deed; with no bids at all the property stays unsold. The turn
+    /// that was interrupted by the auction then resumes (END TURN still
+    /// has to be pressed).
+    fn finish_auction(&mut self, a: &Auction) {
+        match a.high_bidder {
+            Some(w) if a.high_bid > 0 => {
+                let t = BOARD[a.space];
+                self.players[w].cash -= a.high_bid;
+                self.owner[a.space] = Some(w);
+                self.log(format!("{} WINS THE AUCTION FOR ${} ON {}!", self.players[w].name, a.high_bid, t.name));
+                if let Some(g) = t.group {
+                    if self.group_complete(w, g) {
+                        self.log(format!("{} NOW OWNS THE COMPLETE {} GROUP!", self.players[w].name, g.name()));
+                    }
+                }
+            }
+            _ => self.log(format!("AUCTION FAILED: {} STAYS UNSOLD.", BOARD[a.space].name)),
+        }
+        self.auction = None;
+        self.phase = Phase::Roll;
+        self.awaiting_end = true;
+    }
+
+    /// What an AI is willing to pay for `space` at most: list price plus
+    /// group synergy, never above its cash.
+    fn ai_auction_cap(&self, p: usize, space: usize) -> u32 {
+        let t = &BOARD[space];
+        let mut cap = t.price + t.price / 2;
+        if let Some(g) = t.group {
+            let mine = (0..40).filter(|&i| BOARD[i].group == Some(g) && self.owner[i] == Some(p)).count();
+            cap += (mine as u32) * (t.price / 4);
+        }
+        cap.min(self.players[p].cash)
     }
 
     fn ai_wants_buy(&mut self, p: usize, space: usize) -> bool {
@@ -1079,6 +1232,21 @@ impl Game {
                     if self.ai_wants_buy(p, space) { self.do_buy(p); } else { self.pass_buy(); }
                 }
             }
+            Phase::Auction => {
+                // only the seat whose bidding turn it is may act; humans do
+                // it through the auction panel, the AI here
+                let Some(a) = self.auction.clone() else { self.phase = Phase::Roll; return; };
+                let t = a.turn;
+                if !self.players[t].is_ai() { return; }
+                let cap = self.ai_auction_cap(t, a.space);
+                let min = if a.high_bid == 0 { AUCTION_STEP } else { a.high_bid + AUCTION_STEP };
+                if a.high_bidder != Some(t) && min <= cap {
+                    let bid = min.min(cap);
+                    self.auction_action(t, Some(bid));
+                } else {
+                    self.auction_action(t, None);
+                }
+            }
             Phase::Roll => {
                 if self.awaiting_end {
                     // move resolved: hand the turn over, the AI is done here
@@ -1146,20 +1314,47 @@ impl Language {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+/// Optional house rules. Defaults follow the official rules; every flag is a
+/// deviation a table can agree on. The server lobby and the local start menu
+/// both edit the same struct, and it travels with the game state so all
+/// clients see (and the server enforces) the very same rules.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rules {
-    pub initial_cash: u32,
+    /// Official: a property its landing player declines is auctioned to the
+    /// highest bidder (everyone, including the decliner, may bid).
     pub auctions: bool,
-    pub go_salary: bool,
-    pub double_go: bool,
-    pub free_parking: bool,
+    /// House rule: landing exactly on GO pays an EXTRA $200 on top of the
+    /// normal pass-GO salary.
+    pub go_landing_bonus: bool,
+    /// House rule: ignore the bank supply cap (32 houses / 12 hotels).
+    pub unlimited_housing: bool,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Rules { initial_cash: 1500, auctions: false, go_salary: true, double_go: false, free_parking: false }
+        Rules { auctions: true, go_landing_bonus: false, unlimited_housing: false }
     }
 }
+
+/// One running auction. Bidding goes seat by seat; a player may raise the
+/// bid or pass out. The auction ends when one bidder is left (they win at
+/// the current high bid) or when the turn comes back around to the highest
+/// bidder without anyone raising (same result). No bids at all = unsold.
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Auction {
+    pub space: usize,
+    pub high_bid: u32,
+    pub high_bidder: Option<usize>,
+    /// seat whose turn to bid or pass out it is
+    pub turn: usize,
+    /// seats that passed out and may no longer act
+    pub out: Vec<usize>,
+}
+
+/// Minimum bid step and the bank supply limits (official rules).
+pub const AUCTION_STEP: u32 = 10;
+pub const HOUSE_SUPPLY: u32 = 32;
+pub const HOTEL_SUPPLY: u32 = 12;
 
 /// Tile data is language-independent (amounts stay the same in every
 /// language; only the board print and currency symbol differ).
