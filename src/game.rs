@@ -275,7 +275,7 @@ impl Game {
                 bankrupt_turn: 0,
             });
         }
-        Game {
+        let mut g = Game {
             players,
             owner: vec![None; 40],
             houses: vec![0; 40],
@@ -297,6 +297,45 @@ impl Game {
             mortgaged: vec![false; 40],
             language: lang,
             rng: Rng(seed | 1),
+        };
+        g.toss_first_turn();
+        g
+    }
+
+    /// Opening ritual (official rules): every player rolls one die and the
+    /// highest roller takes the first turn; tied players toss again.
+    /// Deterministic from the game seed - the server runs this for network
+    /// games, the client for local games - and the result travels with the
+    /// state, so everyone sees the same first player.
+    fn toss_first_turn(&mut self) {
+        if self.players.len() < 2 {
+            return;
+        }
+        let mut tied: Vec<usize> = (0..self.players.len()).collect();
+        for attempt in 0..12 {
+            let mut rolls: Vec<(usize, u32)> = Vec::new();
+            let mut best = 0u32;
+            for &p in &tied {
+                let r = 1 + self.rng.next(6) as u32;
+                rolls.push((p, r));
+                if r > best {
+                    best = r;
+                }
+            }
+            let names: Vec<String> =
+                rolls.iter().map(|(p, r)| format!("{} {}", self.players[*p].name, r)).collect();
+            let winners: Vec<usize> =
+                rolls.iter().filter(|(_, r)| *r == best).map(|(p, _)| *p).collect();
+            if winners.len() == 1 || attempt == 11 {
+                // safety cap: after 12 tosses the first of the tied players wins
+                self.log(format!("FIRST TOSS: {}", names.join(" - ")));
+                let w = winners[0];
+                self.current = w;
+                self.log(format!("{} TAKES THE FIRST TURN!", self.players[w].name));
+                return;
+            }
+            self.log(format!("FIRST TOSS: {} - TIE", names.join(" - ")));
+            tied = winners;
         }
     }
 

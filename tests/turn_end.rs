@@ -6,6 +6,9 @@ use monopoly3d_lib::game::{Game, Kind, Phase};
 #[test]
 fn buy_holds_the_turn_until_end_turn() {
     let mut g = Game::new([Kind::Human, Kind::Human, Kind::Ai, Kind::Ai], 2, 42);
+    // the opening toss may hand the first turn to either player; this test
+    // is about the END TURN flow, so pin the turn to player 0
+    g.current = 0;
     // force a buy decision for player 0 (non-doubles roll)
     g.phase = Phase::Buy;
     g.buy_space = Some(1);
@@ -30,6 +33,7 @@ fn buy_holds_the_turn_until_end_turn() {
 fn pass_and_doubles_behaviour() {
     // passing also holds the turn
     let mut g = Game::new([Kind::Human, Kind::Human, Kind::Ai, Kind::Ai], 2, 7);
+    g.current = 0; // pin: the toss may have picked player 1
     g.phase = Phase::Buy;
     g.buy_space = Some(3);
     g.dice = [2, 5];
@@ -52,6 +56,7 @@ fn pass_and_doubles_behaviour() {
 #[test]
 fn ai_ends_its_turn_and_hands_over() {
     let mut g = Game::new([Kind::Ai, Kind::Human, Kind::Ai, Kind::Ai], 2, 5);
+    g.current = 0; // pin: the AI must be the one starting
     let mut guard = 0;
     while g.current == 0 && g.phase != Phase::GameOver && guard < 50 {
         guard += 1;
@@ -59,4 +64,23 @@ fn ai_ends_its_turn_and_hands_over() {
     }
     assert_eq!(g.current, 1, "AI must end its turn and hand over to the human");
     assert!(!g.awaiting_end);
+}
+
+#[test]
+fn opening_toss_decides_the_first_player() {
+    // every new game opens with a die toss: deterministic per seed, the
+    // winner is always one of the players, and the log says who
+    for seed in [1u64, 5, 7, 42, 99, 12345, 987654] {
+        let g = Game::new([Kind::Human, Kind::Human, Kind::Ai, Kind::Ai], 2, seed);
+        assert!(g.log.iter().any(|l| l.contains("FIRST TOSS")), "seed {}: no toss log", seed);
+        assert!(g.log.iter().any(|l| l.contains("FIRST TURN")), "seed {}: no winner log", seed);
+        assert!(g.current < 2, "seed {}: current {} out of range", seed, g.current);
+        let g2 = Game::new([Kind::Human, Kind::Human, Kind::Ai, Kind::Ai], 2, seed);
+        assert_eq!(g.current, g2.current, "toss must be deterministic for the same seed");
+    }
+    // four players: same guarantees
+    let g = Game::new([Kind::Human; 4], 4, 777);
+    assert!(g.current < 4);
+    assert!(g.log.iter().any(|l| l.contains("FIRST TOSS")));
+    assert!(g.log.iter().any(|l| l.contains("FIRST TURN")));
 }

@@ -252,7 +252,8 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browse
     let (sink, mut stream) = ws.split();
     let (tx, rx) = mpsc::unbounded_channel::<S2C>();
     spawn_pump(sink, rx);
-    // join the browse-chat audience until this connection leaves
+    // join the shoutbox audience (every connection stays listed, seated or
+    // not) until this connection leaves
     let my_id = CONN_ID.fetch_add(1, Ordering::Relaxed);
     browses.lock().await.push((my_id, tx.clone()));
     let mut conn = Conn { room: None, seat: None, bid: my_id, tx: tx.clone() };
@@ -434,8 +435,7 @@ async fn handle_message(
             rooms.insert(key.clone(), room);
             conn.room = Some(key.clone());
             conn.seat = Some(0);
-            // seated: leave the browse-chat audience
-            browses.lock().await.retain(|(i, _)| *i != conn.bid);
+            // seated players stay in the shoutbox audience (see C2S::Say)
             eprintln!("[{}] hosting game '{}'", addr, disp);
             let room = rooms.get_mut(&key).unwrap();
             // Welcome goes to the hosting connection ONLY: broadcasting it
@@ -506,8 +506,7 @@ async fn handle_message(
             room.seats[seat] = Seat { name: Some(sanitize_name(&name)), token: Some(tok.clone()), tx: Some(tx.clone()), ready: true };
             conn.room = Some(key.clone());
             conn.seat = Some(seat);
-            // seated: leave the browse-chat audience
-            browses.lock().await.retain(|(i, _)| *i != conn.bid);
+            // seated players stay in the shoutbox audience (see C2S::Say)
             let host = room.host_seat == seat;
             eprintln!("[{}] joined game '{}' seat {}", addr, disp, seat);
             let room = rooms.get_mut(&key).unwrap();
@@ -915,29 +914,29 @@ async fn handle_message(
             if m.is_empty() {
                 return;
             }
-            let mut rooms = rooms.lock().await;
-            if let (Some(code), Some(seat)) = (&conn.room, conn.seat) {
+            // The shoutbox is ONE server-wide channel: every connected client
+            // sees every message - in the lobby, while browsing the game list
+            // and in a game. (Old bug: seated players were removed from the
+            // browse audience on join, so lobby chat died between a seated
+            // player and anyone still browsing.)
+            let who = if let (Some(code), Some(seat)) = (&conn.room, conn.seat) {
                 // seated: the seat name is authoritative, client cannot spoof
-                let room = match rooms.get_mut(code) {
-                    Some(r) => r,
-                    None => { send(S2C::Err { m: "game gone".into() }); return; }
-                };
-                let who = match room.seats[seat].name.clone() {
+                let rooms = rooms.lock().await;
+                match rooms.get(code).and_then(|r| r.seats.get(seat).and_then(|s| s.name.clone())) {
                     Some(n) => n,
                     None => { send(S2C::Err { m: "no name, no chat".into() }); return; }
-                };
-                room.broadcast(&S2C::Chat { name: who, msg: m });
+                }
             } else {
-                // browsing: chat goes to everyone else who is browsing too
-                let who = match &name {
+                // browsing: the supplied name is required - no name, no chat
+                match &name {
                     Some(n) if !n.trim().is_empty() => sanitize_name(n),
                     _ => { send(S2C::Err { m: "no name, no chat".into() }); return; }
-                };
-                let msg = S2C::Chat { name: who, msg: m };
-                let browses = browses.lock().await;
-                for (_, btx) in browses.iter() {
-                    let _ = btx.send(msg.clone());
                 }
+            };
+            let msg = S2C::Chat { name: who, msg: m };
+            let browses = browses.lock().await;
+            for (_, btx) in browses.iter() {
+                let _ = btx.send(msg.clone());
             }
         }
 

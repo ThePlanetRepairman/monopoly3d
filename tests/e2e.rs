@@ -427,14 +427,13 @@ async fn buy_decision_stays_with_owner_and_end_turn_passes_the_turn() {
         Some(S2C::Welcome { seat: 1, .. }) => {}
         other => panic!("joiner welcome failed: {}", serde_json::to_string(&other).unwrap()),
     }
-    // two players, joiner auto-ready; the host presses START -> game begins
+    // two players, joiner auto-ready; the host presses START -> game begins.
+    // Do NOT pre-consume the first state on either stream: with the opening
+    // toss the first player can be seat 1, and each stream's driver must see
+    // that first state - to act on it, or to correctly wait it out.
     a.send(text(&C2S::Start)).await.unwrap();
-    // wait on the JOINER stream: consuming the host's initial State here
-    // would steal the very state its driver must act on (the game then
-    // waits forever for a roll that never comes). B ignores this state
-    // anyway - it is the host's turn.
-    assert!(state_within(&mut b, 2500).await, "game did not start");
 
+    let mut started = false;
     let mut saw_buy = false;
     let mut joiner_rejected = false;
     let mut p1_roll_accepted = false;
@@ -452,7 +451,7 @@ async fn buy_decision_stays_with_owner_and_end_turn_passes_the_turn() {
         tokio::select! {
             m = read_s2c(&mut a) => {
                 let game = match m {
-                    Some(S2C::State { game }) => game,
+                    Some(S2C::State { game }) => { started = true; game },
                     Some(_) => continue,
                     None => panic!("host disconnected"),
                 };
@@ -529,6 +528,7 @@ async fn buy_decision_stays_with_owner_and_end_turn_passes_the_turn() {
             _ = tokio::time::sleep(Duration::from_millis(20)) => {}
         }
     }
+    assert!(started, "the game never started");
     assert!(saw_buy, "host never landed on a buyable property in 30s (last_a={:?} last_b={:?})", last_a, last_b);
     assert!(joiner_rejected, "joiner was allowed to buy on the host's turn (last_a={:?} last_b={:?})", last_a, last_b);
     assert!(p1_roll_accepted, "joiner's roll was not accepted (the old freeze bug) (last_a={:?} last_b={:?})", last_a, last_b);

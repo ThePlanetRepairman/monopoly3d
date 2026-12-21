@@ -18,6 +18,10 @@ use protocol::GameInfo;
 const W: usize = 1280;
 const H: usize = 800;
 
+/// How long the token must have stood on the property before the BUY card
+/// pops up, so it never appears while the pawn is still hopping over.
+const BUY_POPUP_DELAY: f32 = 0.35;
+
 /// Token walk animation: the pawn hops along `path` (tile indices, first =
 /// start tile, last = landing tile). Game state already holds the final
 /// position; the scene draws this pawn at the interpolated spot instead.
@@ -89,6 +93,10 @@ struct App {
     local_saved: Option<Game>,
     keyq: KeyChars,
     anim: Option<MoveAnim>,
+    /// Seconds the current player has stood on a buyable property with the
+    /// walk finished; the BUY card only appears once this reaches
+    /// BUY_POPUP_DELAY (reset to 0 while walking or when not buyable).
+    buy_wait: f32,
     quit: bool,
 }
 
@@ -1184,7 +1192,7 @@ fn net_shots(prefix: &str) {
         render::render(&mut fb, &mut zbuf, &cam2, &scene2, scene::board_textures(), W, H);
         ui::draw_board_labels(&mut fb, W, H, &g, &cam2, None);
         let prompt = prompt_for(&g, true);
-        ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false);
+        ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true);
         ui::draw_net_strip(&mut fb, W, H, "NETWORK: 'FRIDAY NIGHT' - WAITING FOR PLAYERS (2/3)", 0.35);
         png::write_png(&format!("{}_strip.png", prefix), W, H, &to_rgb(&fb));
     }
@@ -1265,8 +1273,29 @@ fn screenshot(path: &str) {
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
     let prompt = prompt_for(&g, true);
-    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false);
+    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true);
 
+    png::write_png(path, W, H, &to_rgb(&fb));
+    println!("wrote {}", path);
+}
+
+/// Dev tool: one frame of the game view with the BUY card up (pawn landed on
+/// an unowned top-row property), rendered offscreen - for UI layout work.
+fn screenshot_buy(path: &str) {
+    let mut g = Game::new_lang([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 4, 12345, Language::English);
+    g.current = 0; // the opening toss may have picked an AI player
+    g.phase = Phase::Buy;
+    g.buy_space = Some(24);
+    g.players[0].pos = 24;
+    let mut scene = Scene::new();
+    scene::set_lang(g.language);
+    scene::build_scene(&mut scene, &g);
+    let cam = Camera::orbit([0.0, 0.1, 0.0], 15.0, 42.0, 20.0);
+    let mut fb = vec![0u32; W * H];
+    let mut zbuf = vec![f32::MAX; W * H];
+    render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
+    ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
+    ui::draw_game_ui(&mut fb, W, H, &g, "", true, IHit::None, 0.0, true, true);
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {}", path);
 }
@@ -1306,6 +1335,11 @@ fn main() {
         screenshot(&path);
         return;
     }
+    if let Some(pos) = args.iter().position(|a| a == "--buypopup-shot") {
+        let path = args.get(pos + 1).cloned().unwrap_or_else(|| "buypopup.png".to_string());
+        screenshot_buy(&path);
+        return;
+    }
 
     let mut app = App {
         count: 2,
@@ -1332,6 +1366,7 @@ fn main() {
         local_saved: None,
         keyq: KeyChars::default(),
         anim: None,
+        buy_wait: 0.0,
         quit: false,
     };
 
@@ -1386,6 +1421,17 @@ fn main() {
             }
         }
         let anim_active = app.anim.is_some();
+        // buy-card timing: count the settle time only once the pawn has
+        // fully landed on a property that is actually for sale
+        let buy_pending = app.game.as_ref().map_or(false, |g| {
+            g.phase == Phase::Buy && g.buy_space.is_some() && !g.cur().is_ai()
+                && (!app.net.net_active || g.current == app.net.seat)
+        });
+        if anim_active || !buy_pending {
+            app.buy_wait = 0.0;
+        } else {
+            app.buy_wait += dt;
+        }
         if let Some((pi, x, z, _)) = moving {
             app.last_move = Some((pi, x, z));
         }
@@ -1732,8 +1778,10 @@ fn main() {
             let (buy_showing, end_show, mort_rows, game_over, trade_rows) = {
                 let g = app.game.as_ref().unwrap();
                 let my_seat_turn = !app.net.net_active || g.current == app.net.seat;
-                // the buy popup belongs to the player whose turn it is only
-                let human_buy = g.phase == Phase::Buy && !g.cur().is_ai() && my_seat_turn && !anim_active;
+                // the buy popup belongs to the player whose turn it is only,
+                // and only after the pawn has stood on the property a beat
+                let human_buy = g.phase == Phase::Buy && !g.cur().is_ai() && my_seat_turn
+                    && !anim_active && app.buy_wait >= BUY_POPUP_DELAY;
                 let end_show = g.phase == Phase::Roll && g.awaiting_end && !g.cur().is_ai()
                     && my_seat_turn && !anim_active;
                 let tgt = app.trade.target.min(g.players.len() - 1);
@@ -2162,7 +2210,8 @@ fn main() {
                 // for hover highlighting - same function, same result)
                 let (buy_showing, end_show, mort_rows, game_over, trade_rows) = {
                     let my_seat_turn = !app.net.net_active || g.current == app.net.seat;
-                    let human_buy = g.phase == Phase::Buy && !g.cur().is_ai() && my_seat_turn && !anim_active;
+                    let human_buy = g.phase == Phase::Buy && !g.cur().is_ai() && my_seat_turn
+                        && !anim_active && app.buy_wait >= BUY_POPUP_DELAY;
                     let end_show = g.phase == Phase::Roll && g.awaiting_end && !g.cur().is_ai()
                         && my_seat_turn && !anim_active;
                     let tgt = app.trade.target.min(g.players.len() - 1);
@@ -2200,7 +2249,7 @@ fn main() {
                 } else {
                     prompt_for(g, my_turn_net)
                 };
-                ui::draw_game_ui(&mut fb, W, H, g, &prompt, my_turn_net, ihit, app.time, shoutbox_visible(&app));
+                ui::draw_game_ui(&mut fb, W, H, g, &prompt, my_turn_net, ihit, app.time, shoutbox_visible(&app), buy_showing);
                 ui::draw_options_pill(&mut fb, W, H, app.opt_open, ihit);
                 if app.opt_open {
                     ui::draw_options_menu(&mut fb, W, H,
@@ -2239,7 +2288,8 @@ fn main() {
                 }
                 // "network waiting" strip: a local game runs while the
                 // lobby waits for the other players
-                if !app.net.net_active && app.net.connected && !app.net.lobby.is_empty() && !app.net.started {
+                // (hidden while the buy card is up: both live in the top band)
+                if !app.net.net_active && app.net.connected && !app.net.lobby.is_empty() && !app.net.started && !buy_showing {
                     let rc = app.net.ready_count();
                     let line = if rc >= app.net.max_players {
                         format!("NETWORK: '{}' - ALL PLAYERS READY", app.net.room)

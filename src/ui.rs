@@ -280,12 +280,14 @@ pub mod ig {
     }
 
     pub fn buy_card(w: usize) -> (i64, i64, i64, i64) {
+        // top band over the board's far edge: compact card that never sits
+        // on top of the board in the default view (was: 500x296 mid-board)
         let cx = (w as i64 - 340) / 2;
-        (cx - 250, 180, 500, 296)
+        (cx - 250, 6, 500, 176)
     }
     pub fn buy_btn(which: usize, w: usize) -> (i64, i64, i64, i64) {
         let (x, y, _, _) = buy_card(w);
-        if which == 0 { (x + 40, y + 224, 200, 56) } else { (x + 260, y + 224, 200, 56) }
+        if which == 0 { (x + 60, y + 124, 180, 44) } else { (x + 260, y + 124, 180, 44) }
     }
 
     /// END TURN button: big, bottom centre, clear of every other element.
@@ -653,11 +655,13 @@ fn prop_chip(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, space: usize,
 // ================= in-game UI =================
 
 pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
-                    my_turn: bool, ihit: IHit, t: f32, shout_bottom: bool) {
+                    my_turn: bool, ihit: IHit, t: f32, shout_bottom: bool, buy_gate: bool) {
     let cur = &g.players[g.current];
     // in a network game the buy popup belongs to the player whose turn it
-    // is - everyone else just watches the decision
-    let buy_showing = g.phase == Phase::Buy && !cur.is_ai() && my_turn;
+    // is - everyone else just watches the decision. `buy_gate` carries the
+    // caller's timing gate (pawn landed + settle delay) so the card never
+    // pops up while the token is still walking to the property.
+    let buy_showing = buy_gate && g.phase == Phase::Buy && !cur.is_ai() && my_turn;
 
     // ---- prompt pill: top center over the board (was a left panel) ----
     if !prompt.is_empty() {
@@ -851,20 +855,20 @@ pub fn draw_buy_popup(fb: &mut [u32], w: usize, h: usize, g: &Game, space: usize
         TileKind::Utility => (168, 178, 190),
         _ => (150, 150, 155),
     };
-    gloss_rect(fb, w, h, x + 30, y + 66, 52, 34, 6,
+    gloss_rect(fb, w, h, x + 16, y + 48, 44, 30, 6,
         mix(rgb(sw.0, sw.1, sw.2), rgb(255, 255, 255), 0.30),
         mix(rgb(sw.0, sw.1, sw.2), rgb(0, 0, 0), 0.25), rgb(220, 228, 245));
 
     // name + price
-    text_shadow(fb, w, h, x + 98, y + 64, tile.name, 2, rgb(245, 246, 252));
+    text_shadow(fb, w, h, x + 70, y + 46, tile.name, 2, rgb(245, 246, 252));
     let price_txt = format!("PRICE:  {}{}", g.language.cur(), tile.price);
-    text_shadow(fb, w, h, x + 98, y + 86, &price_txt, 2, GOLD);
+    text_shadow(fb, w, h, x + 70, y + 64, &price_txt, 2, GOLD);
 
     // info lines
     let mut info = String::new();
     if let Some(gr) = tile.group { info = format!("{} GROUP", gr.name()); }
     else { info = match tile.kind { TileKind::Railroad => "RAILROAD", TileKind::Utility => "UTILITY", _ => "" }.to_string(); }
-    text_shadow(fb, w, h, x + 30, y + 122, &info, 1, rgb(170, 182, 205));
+    text_shadow(fb, w, h, x + 16, y + 86, &info, 1, rgb(170, 182, 205));
     if tile.kind == TileKind::Property || tile.kind == TileKind::Railroad || tile.kind == TileKind::Utility {
         let rent = g.rent_of(space, 1);
         let rent_txt = if tile.group.is_some() {
@@ -873,12 +877,12 @@ pub fn draw_buy_popup(fb: &mut [u32], w: usize, h: usize, g: &Game, space: usize
         } else {
             format!("RENT: {}{}", g.language.cur(), rent)
         };
-        text_shadow(fb, w, h, x + 30, y + 136, &rent_txt, 1, rgb(170, 182, 205));
+        text_shadow(fb, w, h, x + 16, y + 98, &rent_txt, 1, rgb(170, 182, 205));
     }
     let cash = g.players[g.current].cash;
     let afford = cash >= tile.price;
     if !afford {
-        text_shadow(fb, w, h, x + 30, y + 156, &format!("NOT ENOUGH CASH ({}{})", g.language.cur(), cash), 1, rgb(250, 130, 100));
+        text_shadow(fb, w, h, x + 16, y + 110, &format!("NOT ENOUGH CASH ({}{})", g.language.cur(), cash), 1, rgb(250, 130, 100));
     }
 
     // BUY / PASS buttons
