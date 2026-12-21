@@ -1290,7 +1290,16 @@ fn screenshot_buy(path: &str) {
     let mut scene = Scene::new();
     scene::set_lang(g.language);
     scene::build_scene(&mut scene, &g);
-    let cam = Camera::orbit([0.0, 0.1, 0.0], 15.0, 42.0, 20.0);
+    // MONO_CAM=x,y,z,dist,elev,azim to shoot other camera angles (the zoomed
+    // landing view and rotated views are what pushed the board under a
+    // top-band card)
+    let cam = match std::env::var("MONO_CAM") {
+        Ok(s) => {
+            let v: Vec<f32> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            Camera::orbit([v[0], v[1], v[2]], v[3], v[4], v[5])
+        }
+        Err(_) => Camera::orbit([0.0, 0.1, 0.0], 15.0, 42.0, 20.0),
+    };
     let mut fb = vec![0u32; W * H];
     let mut zbuf = vec![f32::MAX; W * H];
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
@@ -1834,9 +1843,11 @@ fn main() {
                     open_trade_menu(&mut app);
                 }
             }
+            let g = app.game.as_ref().unwrap();
             let hctx = ui::HitCtx {
                 w: W, h: H,
                 buy: buy_showing,
+                buy_rect: ui::ig::buy_slot(g, W, H),
                 end: end_show,
                 mort: app.mort_menu,
                 mort_rows,
@@ -2222,7 +2233,7 @@ fn main() {
                      g.phase == Phase::GameOver, tr)
                 };
                 let hctx = ui::HitCtx {
-                    w: W, h: H, buy: buy_showing, end: end_show, mort: app.mort_menu,
+                    w: W, h: H, buy: buy_showing, buy_rect: ui::ig::buy_slot(g, W, H), end: end_show, mort: app.mort_menu,
                     mort_rows, opt_open: app.opt_open, game_over,
                     trade: app.trade.open, trade_await: app.trade.await_resp, trade_rows,
                     net_popup: app.net.popup.is_some(),

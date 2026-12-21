@@ -243,6 +243,7 @@ pub struct HitCtx {
     pub w: usize,
     pub h: usize,
     pub buy: bool,       // buy popup showing (modal)
+    pub buy_rect: (i64, i64, i64, i64), // FOR SALE card rect (docked in panel)
     pub end: bool,       // END TURN button showing (clickable)
     pub mort: bool,      // mortgage menu open (modal)
     pub mort_rows: usize,
@@ -279,15 +280,23 @@ pub mod ig {
         (x + 14, y + 52 + i as i64 * 40, w2 - 28, 34)
     }
 
-    pub fn buy_card(w: usize) -> (i64, i64, i64, i64) {
-        // top band over the board's far edge: compact card that never sits
-        // on top of the board in the default view (was: 500x296 mid-board)
-        let cx = (w as i64 - 340) / 2;
-        (cx - 250, 6, 500, 176)
+    /// FOR SALE card height. The card docks INTO the right panel, in place
+    /// of the CURRENT SPACE block while it is up: a top-band card sits over
+    /// the board whenever the camera zooms on a landing or rotates away
+    /// (exactly what players kept complaining about). The panel column is
+    /// the only screen region the 3D board can never intrude into.
+    pub const BUY_CARD_H: i64 = 186;
+
+    /// Where the FOR SALE card docks: right panel, just under the player rows.
+    pub fn buy_slot(g: &Game, w: usize, _h: usize) -> (i64, i64, i64, i64) {
+        let ix = (w as i64) - 340 + 12;
+        let iw = 330i64 - 24;
+        (ix, players_bottom_y(g) + 8, iw, BUY_CARD_H)
     }
-    pub fn buy_btn(which: usize, w: usize) -> (i64, i64, i64, i64) {
-        let (x, y, _, _) = buy_card(w);
-        if which == 0 { (x + 60, y + 124, 180, 44) } else { (x + 260, y + 124, 180, 44) }
+    pub fn buy_btn(which: usize, card: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
+        let (x, y, rw, _) = card;
+        let bw = (rw - 44) / 2;
+        if which == 0 { (x + 16, y + BUY_CARD_H - 58, bw, 44) } else { (x + 28 + bw, y + BUY_CARD_H - 58, bw, 44) }
     }
 
     /// END TURN button: big, bottom centre, clear of every other element.
@@ -380,9 +389,9 @@ pub mod ig {
             if inr(mx, my, x, y, rw, rh) { return IHit::EndTurn; }
         }
         if ctx.buy {
-            let (x, y, rw, rh) = buy_btn(0, ctx.w);
+            let (x, y, rw, rh) = buy_btn(0, ctx.buy_rect);
             if inr(mx, my, x, y, rw, rh) { return IHit::Buy; }
-            let (x, y, rw, rh) = buy_btn(1, ctx.w);
+            let (x, y, rw, rh) = buy_btn(1, ctx.buy_rect);
             if inr(mx, my, x, y, rw, rh) { return IHit::Pass; }
             return IHit::None;
         }
@@ -654,6 +663,18 @@ fn prop_chip(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, space: usize,
 
 // ================= in-game UI =================
 
+/// Screen y just below the last player card in the right panel. Kept in
+/// sync with the player loop in draw_game_ui (same row formula).
+fn players_bottom_y(g: &Game) -> i64 {
+    let mut y = 10 + 56;
+    for (i, _p) in g.players.iter().enumerate() {
+        let props = g.player_props(i);
+        let chip_rows = if props.is_empty() { 0 } else { (props.len() + 15) / 16 };
+        y += 46 + chip_rows as i64 * 20 + 6;
+    }
+    y
+}
+
 pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
                     my_turn: bool, ihit: IHit, t: f32, shout_bottom: bool, buy_gate: bool) {
     let cur = &g.players[g.current];
@@ -764,7 +785,12 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
         y += chh + 6;
     }
 
-    // ---- current space ----
+    // ---- current space, or the FOR SALE card docked in its place ----
+    if buy_showing && g.buy_space.is_some() {
+        let rect = ig::buy_slot(g, w, h);
+        draw_buy_popup(fb, w, h, g, g.buy_space.unwrap(), ihit, t, rect);
+        y = rect.1 + rect.3 + 12;
+    } else {
     y += 2;
     fill_rect(fb, w, h, ix, y, iw, 2, rgb(70, 90, 130));
     y += 10;
@@ -795,6 +821,7 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
             text_shadow(fb, w, h, ix, y, "OWNER: THE BANK", 1, rgb(150, 160, 180));
         }
     }
+    }
 
     // ---- log (moved here from the left side) ----
     y += 12;
@@ -820,13 +847,6 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
         text_shadow(fb, w, h, ix, y + k as i64 * 11, &shown, 1, col);
     }
 
-    // ---- buy / actions popup (unified card) ----
-    if buy_showing {
-        if let Some(sp) = g.buy_space {
-            draw_buy_popup(fb, w, h, g, sp, ihit, t);
-        }
-    }
-
     // ---- END TURN button: the move is resolved, trade/mortgage/build
     // time is up when this gets pressed. Stands out: big, gold, pulsing ----
     if g.phase == Phase::Roll && g.awaiting_end && !cur.is_ai() && my_turn {
@@ -842,9 +862,9 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
 }
 
 /// Buy/actions popup shown when a human lands on an unowned property.
-pub fn draw_buy_popup(fb: &mut [u32], w: usize, h: usize, g: &Game, space: usize, ihit: IHit, t: f32) {
+pub fn draw_buy_popup(fb: &mut [u32], w: usize, h: usize, g: &Game, space: usize, ihit: IHit, t: f32,
+                      (x, y, rw, rh): (i64, i64, i64, i64)) {
     let tile = &crate::game::BOARD[space];
-    let (x, y, rw, rh) = ig::buy_card(w);
     menu_card(fb, w, h, x, y, rw, rh, "FOR SALE", 3);
 
     // big group color swatch
@@ -859,8 +879,16 @@ pub fn draw_buy_popup(fb: &mut [u32], w: usize, h: usize, g: &Game, space: usize
         mix(rgb(sw.0, sw.1, sw.2), rgb(255, 255, 255), 0.30),
         mix(rgb(sw.0, sw.1, sw.2), rgb(0, 0, 0), 0.25), rgb(220, 228, 245));
 
-    // name + price
-    text_shadow(fb, w, h, x + 70, y + 46, tile.name, 2, rgb(245, 246, 252));
+    // name + price (narrow panel: truncate long names with an ellipsis)
+    let maxn = ((rw - 80) / 12).max(4) as usize;
+    let shown: String = if tile.name.chars().count() > maxn {
+        let mut s: String = tile.name.chars().take(maxn - 1).collect();
+        s.push('\u{2026}');
+        s
+    } else {
+        tile.name.to_string()
+    };
+    text_shadow(fb, w, h, x + 70, y + 46, &shown, 2, rgb(245, 246, 252));
     let price_txt = format!("PRICE:  {}{}", g.language.cur(), tile.price);
     text_shadow(fb, w, h, x + 70, y + 64, &price_txt, 2, GOLD);
 
@@ -888,7 +916,7 @@ pub fn draw_buy_popup(fb: &mut [u32], w: usize, h: usize, g: &Game, space: usize
     // BUY / PASS buttons
     let pulse = 0.5 + 0.5 * (t * 2.4).sin();
     for which in 0..2 {
-        let (bx, by, bw, bh) = ig::buy_btn(which, w);
+        let (bx, by, bw, bh) = ig::buy_btn(which, (x, y, rw, rh));
         let hov = match which { 0 => ihit == IHit::Buy, _ => ihit == IHit::Pass };
         let (top, bot, brd, label) = if which == 0 {
             let tt = if afford { mix(rgb(70, 190, 95), rgb(110, 225, 130), pulse * 0.6) } else { rgb(70, 80, 95) };
@@ -898,7 +926,9 @@ pub fn draw_buy_popup(fb: &mut [u32], w: usize, h: usize, g: &Game, space: usize
         };
         let (top, bot, brd) = if which == 0 && !afford { (rgb(70, 80, 95), rgb(40, 46, 58), rgb(120, 130, 150)) } else { (top, bot, brd) };
         gloss_rect(fb, w, h, bx, by, bw, bh, 12, top, bot, brd);
-        text_center_shadow(fb, w, h, bx + bw / 2, by + (bh - 21) / 2, label, 3, rgb(255, 255, 255));
+        // scale 2: the panel-docked buttons are narrower than the old
+        // top-band card's, so scale-3 labels would spill over the edge
+        text_center_shadow(fb, w, h, bx + bw / 2, by + (bh - 14) / 2, label, 2, rgb(255, 255, 255));
     }
 }
 

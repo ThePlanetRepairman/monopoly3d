@@ -436,6 +436,11 @@ async fn buy_decision_stays_with_owner_and_end_turn_passes_the_turn() {
     let mut started = false;
     let mut saw_buy = false;
     let mut joiner_rejected = false;
+    // the host stream can see the same Buy state twice (a broadcast per
+    // phase step); without this guard it would send the joiner's rejection
+    // buy twice, and the second "not your turn" error would trip the
+    // joiner's panic arm below
+    let mut last_buy_sent: u64 = 0;
     let mut p1_roll_accepted = false;
     let mut p1_floor = u64::MAX;
     let mut host_seq = 0u64;
@@ -465,9 +470,12 @@ async fn buy_decision_stays_with_owner_and_end_turn_passes_the_turn() {
                     Phase::GameOver => panic!("game ended unexpectedly"),
                     Phase::Buy if game.current == 0 => {
                         saw_buy = true;
-                        // the joiner tries to decide for the host: must be refused
-                        b.send(text(&C2S::Act { a: "buy".into(), space: None })).await.unwrap();
-                        a.send(text(&C2S::Act { a: "buy".into(), space: None })).await.unwrap();
+                        if last_buy_sent != game.seq {
+                            last_buy_sent = game.seq;
+                            // the joiner tries to decide for the host: must be refused
+                            b.send(text(&C2S::Act { a: "buy".into(), space: None })).await.unwrap();
+                            a.send(text(&C2S::Act { a: "buy".into(), space: None })).await.unwrap();
+                        }
                     }
                     Phase::Roll if game.current == 0 => {
                         if game.awaiting_end {
@@ -519,6 +527,9 @@ async fn buy_decision_stays_with_owner_and_end_turn_passes_the_turn() {
                             }
                             _ => {}
                         }
+                    }
+                    Some(S2C::Err { m }) if m.contains("not your turn") && joiner_rejected => {
+                        // duplicate rejection from a doubled host send: harmless
                     }
                     Some(S2C::Err { m }) => panic!("unexpected server error: {}", m),
                     Some(_) => {} // lobby broadcasts etc.
