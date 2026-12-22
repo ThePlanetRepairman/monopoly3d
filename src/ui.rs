@@ -316,7 +316,7 @@ pub mod ig {
     }
 
     /// House-rules menu (modal card, centered).
-    pub const RULES_ROWS: usize = 4;
+    pub const RULES_ROWS: usize = 5;
     pub fn rules_card(w: usize, h: usize) -> (i64, i64, i64, i64) { (w as i64 / 2 - 260, h as i64 / 2 - 234, 520, 468) }
     pub fn rules_row(i: usize, w: usize, h: usize) -> (i64, i64, i64, i64) {
         let (x, y, _, _) = rules_card(w, h);
@@ -996,7 +996,7 @@ pub fn draw_rules_menu(fb: &mut [u32], w: usize, h: usize, rules: &Rules, ihit: 
         "FREE PARKING LANDING (CLICK TO CYCLE)",
     ];
     let on = [rules.auctions, rules.go_landing_bonus, rules.unlimited_housing, rules.allow_uneven_build];
-    for i in 0..5 {
+    for i in 0..ig::RULES_ROWS {
         let (rx, ry, rrw, rrh) = ig::rules_row(i, w, h);
         let hov = ihit == IHit::RulesRow(i);
         let act = if i == 4 { rules.free_parking != FreeParkingRule::Official } else { on[i] };

@@ -80,6 +80,34 @@ fn auc_act(app: &mut App, amount: Option<u32>) {
     }
 }
 
+/// Escape-key action. Returns true when nothing is open to abandon and the
+/// program should quit (i.e. we are sitting on the start menu).
+fn escape_press(app: &mut App) -> bool {
+    // 1) an open sub-menu closes first
+    if app.opt_open || app.build_menu || app.mort_menu || app.trade.open {
+        app.opt_open = false;
+        app.build_menu = false;
+        app.mort_menu = false;
+        trade_clear(app);
+        return false;
+    }
+    // 2) in play (local or net) abandon back to the start menu
+    if app.game.is_some() || app.net.net_active || app.net.connected {
+        if app.net.connected {
+            net_disconnect(app);
+        } else {
+            app.game = None;
+            app.anim = None;
+            app.focus = 0.0;
+            app.last_move = None;
+        }
+        trade_clear(app);
+        return false;
+    }
+    // 3) nothing to abandon: quitting is allowed
+    true
+}
+
 /// Cycle the free-parking house rule: tax pot -> bank bonus -> official.
 fn cycle_fp(r: FreeParkingRule) -> FreeParkingRule {
     match r {
@@ -1665,7 +1693,7 @@ fn main() {
     let mut last = std::time::Instant::now();
     let lang_order = [Language::English, Language::Dutch, Language::British, Language::German];
 
-    while window.is_open() && !app.quit && !window.is_key_down(Key::Escape) {
+    while window.is_open() && !app.quit {
         let now = std::time::Instant::now();
         let dt = now.duration_since(last).as_secs_f32().min(0.1);
         last = now;
@@ -2157,11 +2185,20 @@ fn main() {
                 }
             }
             // the house-rules menu closes with Escape / Enter like other menus
-            if app.rules_menu
+            let rules_was_open = app.rules_menu;
+            if rules_was_open
                 && (window.is_key_pressed(Key::Escape, KeyRepeat::No)
                     || window.is_key_pressed(Key::Enter, KeyRepeat::No))
             {
                 app.rules_menu = false;
+            }
+            // Escape peels back one layer: an open sub-menu closes first, then
+            // an in-play game (or a joined net room) is abandoned back to the
+            // start menu. Only the start menu itself exits the program.
+            if !rules_was_open && window.is_key_pressed(Key::Escape, KeyRepeat::No) {
+                if escape_press(&mut app) {
+                    app.quit = true;
+                }
             }
             if app.net.popup.is_none() && window.is_key_pressed(Key::Tab, KeyRepeat::No) {
                 app.opt_open = !app.opt_open;
@@ -2747,5 +2784,33 @@ fn main() {
         }
 
         window.update_with_buffer(&fb, W, H).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod rules_hit_tests {
+    /// Regression: the house-rules menu draws `ig::RULES_ROWS` rows and the
+    /// mouse hit test must answer a click for EVERY one of them. The
+    /// free-parking row was once drawn but unclickable because the hit loop
+    /// was still hardcoded to 4 rows.
+    #[test]
+    fn all_drawn_rules_rows_are_clickable() {
+        use crate::ui::{ig, IHit};
+        let (w, h) = (1024usize, 768usize);
+        let c = crate::ui::HitCtx {
+            w, h, buy: false, buy_rect: (0, 0, 0, 0), end: false,
+            mort: false, mort_rows: 0, bld: false, bld_rows: 0,
+            opt_open: false, game_over: false, trade: false,
+            trade_await: false, trade_rows: 0, net_popup: false,
+            net_panel: false, np_host: false, np_started: false,
+            np_active: false, np_humans: 0, rules_menu: true, auc: false,
+        };
+        for i in 0..ig::RULES_ROWS {
+            let (x, y, rw, rh) = ig::rules_row(i, w, h);
+            assert_eq!(ig::hit(x + rw / 2, y + rh / 2, &c), IHit::RulesRow(i),
+                "rules row {} is drawn but not clickable", i);
+        }
+        let (dx, dy, dw, dh) = ig::rules_done(w, h);
+        assert_eq!(ig::hit(dx + dw / 2, dy + dh / 2, &c), IHit::RulesDone);
     }
 }
