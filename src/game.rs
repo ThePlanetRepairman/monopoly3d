@@ -395,6 +395,10 @@ impl Game {
         if !self.group_complete(p, g) { return false; }
         let h = self.houses[space];
         if h >= 4 { return false; }
+        // official: no building while any street of the group is mortgaged
+        for i in 0..40 {
+            if BOARD[i].group == Some(g) && self.mortgaged[i] { return false; }
+        }
         // official bank supply: 32 houses / 12 hotels, unless the house
         // rule "unlimited housing" is on
         if !self.rules.unlimited_housing {
@@ -441,6 +445,69 @@ impl Game {
         self.log(format!("{} BUILDS {} ON {} ({} HOUSE{})",
             self.players[p].name, if h == 4 { "HOTEL" } else { "A HOUSE" },
             BOARD[space].name, h, if h > 1 { "S" } else { "" }));
+        true
+    }
+
+    /// Spaces shown in the build / sell menu: owned properties that sit in
+    /// a complete colour group (the menu only appears once you own one).
+    pub fn build_menu_spaces(&self, p: usize) -> Vec<usize> {
+        (0..40)
+            .filter(|&i| {
+                BOARD[i].kind == TileKind::Property
+                    && BOARD[i].group.map(|gr| self.group_complete(p, gr)).unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// One-line bank supply summary for the build menu.
+    pub fn bank_supply_line(&self) -> String {
+        if self.rules.unlimited_housing {
+            "BANK: UNLIMITED HOUSING".to_string()
+        } else {
+            format!("BANK: {} HOUSES / {} HOTELS LEFT",
+                HOUSE_SUPPLY.saturating_sub(self.houses_built()),
+                HOTEL_SUPPLY.saturating_sub(self.hotels_built()))
+        }
+    }
+
+    /// Selling mirrors building: buildings go back at half price, but only
+    /// evenly and in reverse order - a lot may be sold only while no group
+    /// mate stands higher than it. A hotel counts as its own level and may
+    /// always come down, returning its four houses from the bank.
+    pub fn can_sell(&self, p: usize, space: usize) -> bool {
+        let t = &BOARD[space];
+        if t.kind != TileKind::Property { return false; }
+        if self.owner[space] != Some(p) { return false; }
+        let v = self.houses[space];
+        if v == 0 { return false; }
+        let g = t.group.unwrap();
+        for i in 0..40 {
+            if BOARD[i].group == Some(g) && i != space && self.houses[i] > v { return false; }
+        }
+        true
+    }
+
+    /// Sell one building (house, or hotel -> four houses) back to the bank
+    /// at half the purchase price. Server-side this is the anti-cheat gate:
+    /// only validated transactions ever change the board.
+    pub fn sell_house(&mut self, p: usize, space: usize) -> bool {
+        if !self.can_sell(p, space) { return false; }
+        let gain = BOARD[space].house_cost / 2;
+        let v = self.houses[space];
+        if v == 4 {
+            // hotel comes down: its four houses return from the bank stock
+            if !self.rules.unlimited_housing && self.houses_built() + 4 > HOUSE_SUPPLY {
+                self.log("BANK HAS NO HOUSES LEFT TO RETURN".to_string());
+                return false;
+            }
+            self.houses[space] = 4;
+            self.players[p].cash += gain;
+            self.log(format!("{} SELLS THE HOTEL ON {} FOR ${}", self.players[p].name, BOARD[space].name, gain));
+        } else {
+            self.houses[space] = v - 1;
+            self.players[p].cash += gain;
+            self.log(format!("{} SELLS A HOUSE ON {} FOR ${}", self.players[p].name, BOARD[space].name, gain));
+        }
         true
     }
 

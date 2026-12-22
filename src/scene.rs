@@ -227,17 +227,23 @@ pub fn build_scene_at(scene: &mut Scene, g: &Game, moving: Option<(usize, f32, f
             let cz = (sz0 + sz1) * 0.5;
             let len = if horiz { sx1 - sx0 } else { sz1 - sz0 };
             if h == 4 {
-                // hotel
-                let hw = 0.42; let hd = 0.22;
+                // hotel: a little larger than a house, red with dark roof
+                let hw = 0.26; let hd = 0.18;
                 let (bx0, bz0, bx1, bz1) = if horiz {
                     (cx - hw * 0.5, cz - hd * 0.5, cx + hw * 0.5, cz + hd * 0.5)
                 } else {
                     (cx - hd * 0.5, cz - hw * 0.5, cx + hd * 0.5, cz + hw * 0.5)
                 };
-                scene.box_(bx0, BY, bz0, bx1, BY + 0.13, bz1, (200, 40, 40), true);
-                scene.pyramid(bx0, BY + 0.13, bz0, bx1, BY + 0.25, bz1, (150, 25, 25));
+                scene.box_(bx0, BY, bz0, bx1, BY + 0.12, bz1, (205, 45, 45), true);
+                scene.pyramid(bx0, BY + 0.12, bz0, bx1, BY + 0.20, bz1, (160, 28, 28));
             } else {
-                let positions = [0.25_f32, 0.5, 0.75];
+                // up to four light-green houses share the colour strip
+                let positions: &[f32] = match h {
+                    1 => &[0.5],
+                    2 => &[0.3125, 0.6875],
+                    3 => &[0.2, 0.5, 0.8],
+                    _ => &[0.125, 0.375, 0.625, 0.875],
+                };
                 for k in 0..h {
                     let f = positions[k as usize];
                     let (hx, hz) = if horiz {
@@ -245,9 +251,9 @@ pub fn build_scene_at(scene: &mut Scene, g: &Game, moving: Option<(usize, f32, f
                     } else {
                         (cx, sz0 + len * f)
                     };
-                    let s = 0.09;
-                    scene.box_(hx - s, BY, hz - s, hx + s, BY + 0.12, hz + s, (35, 165, 70), true);
-                    scene.pyramid(hx - s - 0.02, BY + 0.12, hz - s - 0.02, hx + s + 0.02, BY + 0.21, hz + s + 0.02, (20, 120, 50));
+                    let s = 0.075;
+                    scene.box_(hx - s, BY, hz - s, hx + s, BY + 0.10, hz + s, (140, 230, 160), true);
+                    scene.pyramid(hx - s - 0.02, BY + 0.10, hz - s - 0.02, hx + s + 0.02, BY + 0.17, hz + s + 0.02, (90, 200, 120));
                 }
             }
         }

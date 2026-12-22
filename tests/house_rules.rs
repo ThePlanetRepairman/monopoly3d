@@ -135,3 +135,48 @@ fn housing_supply_capped_by_default() {
     assert!(h.build_house(0, owned[15]));
 }
 
+
+#[test]
+fn sell_buildings_even_reverse_half_price() {
+    let mut g = Game::new([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 2, 11);
+    g.owner[1] = Some(0);
+    g.owner[3] = Some(0); // brown group complete
+    assert!(g.can_build(0, 1));
+    g.build_house(0, 1);
+    g.build_house(0, 3);
+    g.build_house(0, 1); // [2,1]
+    assert!(!g.can_sell(0, 3), "even reverse: cannot sell from the lower lot");
+    let cash = g.players[0].cash;
+    assert!(g.sell_house(0, 1));
+    assert_eq!(g.houses[1], 1);
+    assert_eq!(g.players[0].cash, cash + 25, "houses sell back at half price");
+    g.mortgaged[3] = true;
+    assert!(!g.can_build(0, 1), "official: no building in a mortgaged group");
+}
+
+#[test]
+fn hotel_sell_returns_four_houses_from_bank() {
+    let mut g = Game::new([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 2, 11);
+    g.owner[1] = Some(0);
+    g.owner[3] = Some(0);
+    g.houses[1] = 4; // hotel standing
+    let cash = g.players[0].cash;
+    assert!(g.sell_house(0, 1));
+    assert_eq!(g.houses[1], 4, "a hotel comes down to four houses");
+    assert_eq!(g.players[0].cash, cash + 25);
+
+    // with the bank stock nearly empty the hotel cannot come down
+    let mut g2 = Game::new([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 2, 11);
+    g2.owner[1] = Some(0);
+    g2.owner[3] = Some(0);
+    g2.houses[1] = 4;
+    let mut placed = 0;
+    for s in 0..40 {
+        if placed >= 30 { break; }
+        if s == 1 || s == 3 { continue; }
+        g2.houses[s] = 2;
+        placed += 2;
+    }
+    assert_eq!(g2.houses_built(), 30);
+    assert!(!g2.sell_house(0, 1), "bank has no houses left to return");
+}

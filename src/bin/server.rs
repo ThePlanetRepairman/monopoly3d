@@ -782,6 +782,17 @@ async fn handle_message(
                         return;
                     }
                 }
+                "sell" => {
+                    let s = match space {
+                        Some(s) if s < 40 => s,
+                        _ => { send(S2C::Err { m: "bad sell space".into() }); return; }
+                    };
+                    // the server is the referee: only validated sells happen
+                    if !game.sell_house(seat, s) {
+                        send(S2C::Err { m: "cannot sell there (evenly, in reverse order)".into() });
+                        return;
+                    }
+                }
                 "mortgage" => {
                     let s = match space {
                         Some(s) if s < 40 => s,

@@ -243,6 +243,9 @@ pub enum IHit {
     NetPanel(NetPanelAction), // lobby panel buttons
     RulesRow(usize),    // house-rules menu: toggle row 0..2
     RulesDone,          // house-rules menu: DONE
+    BldPlus(usize),     // build menu: build a house/hotel on row
+    BldSell(usize),     // build menu: sell a building from row
+    BldClose,           // build menu: CLOSE
     AucBid(u32),        // auction panel: bid +amount
     AucPass,            // auction panel: pass out
 }
@@ -256,6 +259,8 @@ pub struct HitCtx {
     pub end: bool,       // END TURN button showing (clickable)
     pub mort: bool,      // mortgage menu open (modal)
     pub mort_rows: usize,
+    pub bld: bool,       // build / sell menu open (modal)
+    pub bld_rows: usize, // visible rows in the build menu
     pub opt_open: bool,
     pub game_over: bool, // game-over card (modal)
     pub trade: bool,     // trade menu open (modal)
@@ -370,6 +375,25 @@ pub mod ig {
     }
 
     pub const MORT_MAX_ROWS: usize = 20;
+    pub const BLD_MAX_ROWS: usize = 6;
+    pub fn bld_card(w: usize, h: usize, rows: usize) -> (i64, i64, i64, i64) {
+        let rh = 118 + rows.min(BLD_MAX_ROWS) as i64 * 34 + 64;
+        (w as i64 / 2 - 310, h as i64 / 2 - rh / 2, 620, rh)
+    }
+    /// (row background, build button, sell button) for build-menu row i
+    pub fn bld_rects(i: usize, w: usize, h: usize, rows: usize)
+        -> ((i64, i64, i64, i64), (i64, i64, i64, i64), (i64, i64, i64, i64)) {
+        let (x, y, rw, _) = bld_card(w, h, rows);
+        let row = (x + 14, y + 62 + i as i64 * 34, rw - 28, 30);
+        let plus = (row.0 + row.2 - 202, row.1 + 1, 98, 28);
+        let sell = (row.0 + row.2 - 100, row.1 + 1, 98, 28);
+        (row, plus, sell)
+    }
+    pub fn bld_close(w: usize, h: usize, rows: usize) -> (i64, i64, i64, i64) {
+        let (x, y, rw, rh) = bld_card(w, h, rows);
+        (x + rw - 116, y + rh - 44, 100, 30)
+    }
+
     pub fn mort_card(w: usize, _h: usize, rows: usize) -> (i64, i64, i64, i64) {
         let bx = (w as i64 - 340) / 2 - 290;
         let vis = rows.min(MORT_MAX_ROWS);
@@ -449,6 +473,16 @@ pub mod ig {
                     };
                 }
             }
+        }
+        if ctx.bld {
+            for i in 0..ctx.bld_rows.min(BLD_MAX_ROWS) {
+                let (_row, plus, sell) = bld_rects(i, ctx.w, ctx.h, ctx.bld_rows);
+                if inr(mx, my, plus.0, plus.1, plus.2, plus.3) { return IHit::BldPlus(i); }
+                if inr(mx, my, sell.0, sell.1, sell.2, sell.3) { return IHit::BldSell(i); }
+            }
+            let (cx, cy, cw, ch) = bld_close(ctx.w, ctx.h, ctx.bld_rows);
+            if inr(mx, my, cx, cy, cw, ch) { return IHit::BldClose; }
+            return IHit::None;
         }
         if ctx.mort {
             for i in 0..ctx.mort_rows.min(MORT_MAX_ROWS) {
@@ -1165,6 +1199,71 @@ pub fn draw_options_menu(fb: &mut [u32], w: usize, h: usize, st: &OptState, ihit
 }
 
 /// Glossy mortgage menu (unified card), centered over the board.
+/// Build / sell menu (key B): one row per owned property in a complete
+/// colour group, with a build and a sell button each. Enabled states come
+/// straight from the engine, so the picture never lies about what is legal.
+pub fn draw_build_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, ihit: IHit) {
+    let p = g.current;
+    let spaces = g.build_menu_spaces(p);
+    let (x, y, rw, rh) = ig::bld_card(w, h, spaces.len());
+    menu_card(fb, w, h, x, y, rw, rh, "BUILD / SELL", 2);
+    text_center_shadow(fb, w, h, x + rw / 2, y + 38,
+        &format!("{} - CASH: {}{}", g.players[p].name, g.language.cur(), g.players[p].cash),
+        1, rgb(140, 230, 150));
+    if spaces.is_empty() {
+        text_center_shadow(fb, w, h, x + rw / 2, y + 70,
+            "NO COMPLETE COLOUR GROUP YET", 2, rgb(160, 170, 195));
+    }
+    for (k, &s) in spaces.iter().enumerate().take(ig::BLD_MAX_ROWS) {
+        let (row, plus, sell) = ig::bld_rects(k, w, h, spaces.len());
+        let t = &crate::game::BOARD[s];
+        gloss_rect(fb, w, h, row.0, row.1, row.2, row.3, 5,
+            rgb(30, 38, 60), rgb(22, 28, 46), rgb(80, 95, 130));
+        prop_chip(fb, w, h, row.0 + 4, row.1 + 3, s, g.players[p].color, g.mortgaged[s], g.houses[s]);
+        text_shadow(fb, w, h, row.0 + 28, row.1 + 8, t.name, 1, rgb(228, 234, 248));
+        let state = match g.houses[s] {
+            0 => "-".to_string(),
+            4 => "HOTEL".to_string(),
+            n => format!("{} HOUSE{}", n, if n > 1 { "S" } else { "" }),
+        };
+        let sw = state.len() as i64 * 6;
+        text_shadow(fb, w, h, plus.0 - sw - 10, row.1 + 8, &state, 1, rgb(170, 182, 205));
+        // build / sell buttons, greyed out when the engine says no
+        let (cb, cs) = (g.can_build(p, s), g.can_sell(p, s));
+        for (which, rect, en, label, top, bot, brd) in [
+            (0, plus, cb,
+             format!("+{}{}", g.language.cur(), t.house_cost),
+             rgb(90, 200, 120), rgb(28, 110, 55), rgb(150, 240, 170)),
+            (1, sell, cs,
+             format!("-{}{}", g.language.cur(), t.house_cost / 2),
+             rgb(220, 110, 90), rgb(150, 45, 35), rgb(250, 170, 150)),
+        ] {
+            let hov = (which == 0 && ihit == IHit::BldPlus(k))
+                || (which == 1 && ihit == IHit::BldSell(k));
+            let (top, bot, brd) = if !en {
+                (rgb(58, 66, 84), rgb(34, 40, 54), rgb(90, 100, 120))
+            } else if hov {
+                (mix(top, rgb(255, 255, 255), 0.25), bot, mix(brd, rgb(255, 255, 255), 0.3))
+            } else {
+                (top, bot, brd)
+            };
+            gloss_rect(fb, w, h, rect.0, rect.1, rect.2, rect.3, 8, top, bot, brd);
+            text_center_shadow(fb, w, h, rect.0 + rect.2 / 2, rect.1 + (rect.3 - 14) / 2,
+                &label, 1, if en { rgb(255, 255, 255) } else { rgb(150, 158, 175) });
+        }
+    }
+    if spaces.len() > ig::BLD_MAX_ROWS {
+        text_shadow(fb, w, h, x + 16, y + 62 + ig::BLD_MAX_ROWS as i64 * 34 + 6,
+            &format!("... AND {} MORE", spaces.len() - ig::BLD_MAX_ROWS), 1, rgb(140, 152, 175));
+    }
+    text_shadow(fb, w, h, x + 16, y + rh - 34, &g.bank_supply_line(), 1, rgb(150, 200, 235));
+    let (cx, cy, cw, ch) = ig::bld_close(w, h, spaces.len());
+    let hov = ihit == IHit::BldClose;
+    let top = if hov { rgb(120, 230, 140) } else { rgb(70, 190, 95) };
+    gloss_rect(fb, w, h, cx, cy, cw, ch, 8, top, rgb(20, 110, 55), rgb(200, 255, 210));
+    text_center_shadow(fb, w, h, cx + cw / 2, cy + (ch - 14) / 2, "CLOSE", 1, rgb(255, 255, 255));
+}
+
 pub fn draw_mortgage_panel(fb: &mut [u32], w: usize, h: usize, g: &Game, sel_idx: usize, ihit: IHit) {
     let p = g.current;
     let props = g.player_props(p);

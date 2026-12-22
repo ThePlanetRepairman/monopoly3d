@@ -160,6 +160,7 @@ struct App {
     build_cycle: usize,
 
     mort_menu: bool,
+    build_menu: bool,
     mort_sel: usize,
     opt_open: bool,
     /// House rules for LOCAL games (set via the RULES button / menu).
@@ -301,7 +302,7 @@ fn trade_cycle_target(app: &mut App, dir: i32) {
 fn open_trade_menu(app: &mut App) {
     app.trade.open = true;
     app.opt_open = false;
-    app.mort_menu = false;
+    app.mort_menu = false; app.build_menu = false;
     trade_reset(app);
     if app.net.net_active {
         if let Some(g) = app.game.as_ref() {
@@ -645,6 +646,8 @@ fn net_panel_view(app: &App) -> ui::NetPanelView<'_> {
 /// else is inert). `panel` says whether the lobby panel is underneath.
 fn rules_menu_hitctx(app: &App, panel: bool) -> ui::HitCtx {
     ui::HitCtx {
+                bld: false,
+                bld_rows: 0,
         w: W, h: H, buy: false, buy_rect: ui::ig::buy_slot(W, H), end: false,
         mort: false, mort_rows: 0, opt_open: false, game_over: false,
         trade: false, trade_await: false, trade_rows: 0,
@@ -708,7 +711,7 @@ fn net_resume_saved(app: &mut App) {
         app.game = Some(g);
         app.anim = None;
         app.focus = 0.0;
-        app.mort_menu = false;
+        app.mort_menu = false; app.build_menu = false;
         app.opt_open = false;
         trade_clear(app);
         app.cam_azim = 20.0;
@@ -740,7 +743,7 @@ fn net_enter_game(app: &mut App) {
         note_toss(app);
         app.focus = 0.0;
         app.opt_open = false;
-        app.mort_menu = false;
+        app.mort_menu = false; app.build_menu = false;
         trade_clear(app);
         app.cam_azim = 20.0;
         app.cam_elev = 42.0;
@@ -1363,6 +1366,31 @@ fn tokens_shot(path: &str) {
     println!("wrote {} {}x{}", path, W, H);
 }
 
+/// Dev tool: one frame with the BUILD / SELL menu up over a board that has
+/// houses and a hotel - for UI layout work.
+fn build_shot(path: &str) {
+    let mut g = Game::new_lang([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 4, 12345, Language::English);
+    g.owner[1] = Some(0);
+    g.owner[3] = Some(0);
+    g.houses[1] = 2;
+    g.houses[3] = 1;
+    g.players[0].cash = 1200;
+    g.current = 0;
+    let mut scene = Scene::new();
+    scene::set_lang(g.language);
+    scene::build_scene(&mut scene, &g);
+    let cam = Camera::orbit([0.0, 0.0, 0.0], 14.5, 42.0, 28.0);
+    let mut fb = vec![0u32; W * H];
+    let mut zbuf = vec![f32::MAX; W * H];
+    render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
+    ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
+    let prompt = prompt_for(&g, true);
+    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false);
+    ui::draw_build_menu(&mut fb, W, H, &g, IHit::None);
+    png::write_png(path, W, H, &to_rgb(&fb));
+    println!("wrote {}", path);
+}
+
 fn screenshot(path: &str) {
     let kinds = [Kind::Ai, Kind::Ai, Kind::Ai, Kind::Ai];
     let lang = std::env::var("MONO_LANG").ok()
@@ -1512,6 +1540,11 @@ fn screenshot_toss(path: &str) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--build-shot") {
+        let path = args.get(pos + 1).cloned().unwrap_or_else(|| "build_menu.png".to_string());
+        build_shot(&path);
+        return;
+    }
     if let Some(pos) = args.iter().position(|a| a == "--dump-board") {
         let path = args.get(pos + 1).cloned().unwrap_or_else(|| "board_preview.png".to_string());
         let (w, h, data) = boardtex::paint(186);
@@ -1579,6 +1612,7 @@ fn main() {
         build_cycle: 0,
 
         mort_menu: false,
+        build_menu: false,
         mort_sel: 0,
         rules: Rules::default(),
         rules_menu: false,
@@ -1668,7 +1702,7 @@ fn main() {
         let mut want_build = false;
         let human_turn = app.game.as_ref().map(|g| g.phase != Phase::GameOver && !g.cur().is_ai()).unwrap_or(false);
         // modal menus block game hotkeys so nothing fires behind them
-        let modal = app.opt_open || app.mort_menu || app.trade.open
+        let modal = app.opt_open || app.mort_menu || app.build_menu || app.trade.open
             || app.net.popup.is_some() || app.net.screen == NetScreen::Panel;
 
         if app.game.is_some() {
@@ -1997,7 +2031,7 @@ fn main() {
                             app.game.as_mut().unwrap().rules = app.rules;
                             note_toss(&mut app);
                             app.ai_timer = 1.0;
-                            app.mort_menu = false;
+                            app.mort_menu = false; app.build_menu = false;
                             app.opt_open = false;
                             trade_clear(&mut app);
                             app.anim = None;
@@ -2048,7 +2082,7 @@ fn main() {
                 app.game.as_mut().unwrap().rules = app.rules;
                 note_toss(&mut app);
                 app.ai_timer = 1.0;
-                app.mort_menu = false;
+                app.mort_menu = false; app.build_menu = false;
                 app.opt_open = false;
                 trade_clear(&mut app);
                 app.anim = None;
@@ -2116,7 +2150,7 @@ fn main() {
             }
             if app.net.popup.is_none() && window.is_key_pressed(Key::Tab, KeyRepeat::No) {
                 app.opt_open = !app.opt_open;
-                if app.opt_open { app.mort_menu = false; trade_clear(&mut app); }
+                if app.opt_open { app.mort_menu = false; app.build_menu = false; trade_clear(&mut app); }
             }
             // T opens/closes the trade menu: your turn only, no buy popup up
             if window.is_key_pressed(Key::T, KeyRepeat::No)
@@ -2133,6 +2167,8 @@ fn main() {
                 }
             }
             let hctx = ui::HitCtx {
+                bld: app.build_menu,
+                bld_rows: app.game.as_ref().map(|g| g.build_menu_spaces(g.current).len()).unwrap_or(0),
                 w: W, h: H,
                 buy: buy_showing,
                 buy_rect: ui::ig::buy_slot(W, H),
@@ -2195,6 +2231,30 @@ fn main() {
                         }
                     }
                     IHit::MortRow(k) => { app.mort_sel = k; }
+                    IHit::BldClose => app.build_menu = false,
+                    IHit::BldPlus(k) | IHit::BldSell(k) => {
+                        let plus = ihit == IHit::BldPlus(k);
+                        let s = match app.game.as_ref() {
+                            Some(g) => g.build_menu_spaces(g.current).get(k).copied(),
+                            None => None,
+                        };
+                        if let Some(s) = s {
+                            if app.net.net_active {
+                                // the server validates and applies the transaction
+                                net_send(&mut app, NetCmd::Act {
+                                    a: if plus { "build" } else { "sell" }.into(),
+                                    space: Some(s),
+                                });
+                            } else if let Some(g) = app.game.as_mut() {
+                                let p = g.current;
+                                let ok = if plus { g.build_house(p, s) } else { g.sell_house(p, s) };
+                                if !ok {
+                                    g.log(format!("{} NOT POSSIBLE HERE",
+                                        if plus { "BUILD" } else { "SELL" }));
+                                }
+                            }
+                        }
+                    }
                     IHit::MortMort | IHit::MortUnmort => {
                         let unm = ihit == IHit::MortUnmort;
                         let target = {
@@ -2221,7 +2281,7 @@ fn main() {
                     }
                     IHit::OptPill => {
                         app.opt_open = !app.opt_open;
-                        if app.opt_open { app.mort_menu = false; }
+                        if app.opt_open { app.mort_menu = false; app.build_menu = false; }
                     }
                     IHit::Opt(i) => match i {
                         0 => {
@@ -2260,7 +2320,7 @@ fn main() {
                         5 => {
                             app.game = None;
                             app.opt_open = false;
-                            app.mort_menu = false;
+                            app.mort_menu = false; app.build_menu = false;
                             app.anim = None;
                             app.focus = 0.0;
                             app.last_move = None;
@@ -2353,7 +2413,7 @@ fn main() {
                             }
                             note_toss(&mut app);
                             app.ai_timer = 1.0;
-                            app.mort_menu = false;
+                            app.mort_menu = false; app.build_menu = false;
                             app.opt_open = false;
                             app.anim = None;
                             app.focus = 0.0;
@@ -2389,14 +2449,31 @@ fn main() {
                 }
             }
 
+            // ---- build / sell menu keyboard ----
+            if window.is_key_pressed(Key::B, KeyRepeat::No) && human_turn && !anim_active
+                && !app.trade.open && app.net.popup.is_none()
+                && app.game.as_ref().map(|g| g.phase != Phase::Auction).unwrap_or(false) {
+                let openable = app.game.as_ref()
+                    .map(|g| !g.build_menu_spaces(g.current).is_empty())
+                    .unwrap_or(false);
+                if app.build_menu {
+                    app.build_menu = false;
+                } else if openable {
+                    app.build_menu = true;
+                    app.mort_menu = false;
+                    app.opt_open = false;
+                }
+            }
+
             // ---- mortgage menu keyboard ----
             let mut m_toggled = false;
             if window.is_key_pressed(Key::M, KeyRepeat::No) && human_turn && !anim_active && !app.trade.open && app.net.popup.is_none() {
                 m_toggled = true;
                 if app.mort_menu {
-                    app.mort_menu = false;
+                    app.mort_menu = false; app.build_menu = false;
                 } else {
                     app.mort_menu = true;
+                    app.build_menu = false;
                     app.opt_open = false;
                     app.mort_sel = 0;
                 }
@@ -2407,7 +2484,7 @@ fn main() {
                     let g = app.game.as_ref().unwrap();
                     g.player_props(g.current)
                 };
-                if props.is_empty() { app.mort_menu = false; }
+                if props.is_empty() { app.mort_menu = false; app.build_menu = false; }
                 if window.is_key_pressed(Key::Up, KeyRepeat::No) && app.mort_sel > 0 { app.mort_sel -= 1; }
                 if window.is_key_pressed(Key::Down, KeyRepeat::No) && app.mort_sel + 1 < props.len() { app.mort_sel += 1; }
                 if !props.is_empty() && app.mort_sel < props.len() {
@@ -2539,6 +2616,8 @@ fn main() {
                      g.phase == Phase::GameOver, tr, auc_showing)
                 };
                 let hctx = ui::HitCtx {
+                bld: app.build_menu,
+                bld_rows: app.game.as_ref().map(|g| g.build_menu_spaces(g.current).len()).unwrap_or(0),
                     w: W, h: H, buy: buy_showing, buy_rect: ui::ig::buy_slot(W, H), end: end_show, mort: app.mort_menu,
                     mort_rows, opt_open: app.opt_open, game_over,
                     trade: app.trade.open, trade_await: app.trade.await_resp, trade_rows,
@@ -2590,6 +2669,11 @@ fn main() {
                 }
                 if app.mort_menu {
                     ui::draw_mortgage_panel(&mut fb, W, H, g, app.mort_sel, ihit);
+                    if app.build_menu {
+                        if let Some(g) = app.game.as_ref() {
+                            ui::draw_build_menu(&mut fb, W, H, g, ihit);
+                        }
+                    }
                 }
                 if app.trade.open {
                     let tgt = app.trade.target.min(g.players.len() - 1);
