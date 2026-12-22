@@ -117,6 +117,8 @@ pub enum NetEvent {
     /// Outcome of our pending offer, or a withdrawal notice for a target.
     TradeResult { ok: bool, m: String, from: usize },
     State(Box<Game>),
+    /// The room's game ended early: too few players remained after a drop.
+    Ended(String),
     Err(String),
     /// Socket closed (either side, or we asked to disconnect).
     Disconnected,
@@ -266,6 +268,7 @@ async fn run(
                                 S2C::TradeOffer { from, give, get, cash_out, cash_in } => NetEvent::TradeOffer { from, give, get, cash_out, cash_in },
                                 S2C::TradeResult { ok, m, from } => NetEvent::TradeResult { ok, m, from },
                                 S2C::State { game } => NetEvent::State(Box::new(game)),
+                                S2C::Ended { reason } => NetEvent::Ended(reason),
                                 S2C::Err { m } => NetEvent::Err(m),
                                 S2C::Pong => continue,
                             };

@@ -508,6 +508,12 @@ enum NetPopup {
     /// strings are pre-formatted from the game snapshot when the offer
     /// arrives, so rendering needs no board lookup.
     TradeOffer { seat: usize, l1: String, l2: String, l3: String },
+    /// Passive notice: a player dropped out of the running network game;
+    /// the game continues without them.
+    Left(String),
+    /// Passive notice: the network game ended early because too few players
+    /// remained after a drop.
+    Ended(String),
 }
 
 /// Everything a popup needs to render, with owned strings so the view can
@@ -634,6 +640,24 @@ impl NetState {
                 title: "WAITING",
                 l1: "WAITING FOR OTHER PLAYERS TO BE READY".into(),
                 l2: format!("{}/{} PLAYERS READY  -  YOU CAN PLAY A LOCAL GAME", self.ready_count(), self.max_players),
+                l3: None,
+                buttons: false,
+                b0: "",
+                b1: "",
+            }),
+            Some(NetPopup::Left(ref m)) => Some(PopupText {
+                title: "PLAYER LEFT",
+                l1: m.clone(),
+                l2: "THE GAME CONTINUES WITHOUT THEM".into(),
+                l3: None,
+                buttons: false,
+                b0: "",
+                b1: "",
+            }),
+            Some(NetPopup::Ended(ref m)) => Some(PopupText {
+                title: "GAME OVER",
+                l1: m.clone(),
+                l2: "THE NETWORK GAME HAS ENDED".into(),
                 l3: None,
                 buttons: false,
                 b0: "",
@@ -1074,6 +1098,15 @@ fn net_event(app: &mut App, ev: NetEvent) {
         }
         NetEvent::State(g) => {
             if n.net_active {
+                // announce players that dropped out of this running game
+                let mut left: Vec<String> = Vec::new();
+                if let Some(old) = app.game.as_ref() {
+                    for (i, np) in g.players.iter().enumerate() {
+                        if np.gone && old.players.get(i).map(|p| !p.gone).unwrap_or(false) {
+                            left.push(np.name.clone());
+                        }
+                    }
+                }
                 let before = app.game.as_ref().map(snap_positions);
                 app.game = Some(*g);
                 if let (Some(gg), Some(b)) = (app.game.as_ref(), before) {
@@ -1081,12 +1114,35 @@ fn net_event(app: &mut App, ev: NetEvent) {
                         app.anim = Some(a);
                     }
                 }
+                // announce the drop-out before the whole-app borrow below
+                if !left.is_empty() && n.popup.is_none() {
+                    if let Some(gg) = app.game.as_mut() {
+                        gg.log("A PLAYER LEFT THE GAME".to_string());
+                    }
+                    n.popup = Some(NetPopup::Left(format!("{} LEFT THE GAME", left.join(" + "))));
+                }
                 // a fresh game arriving over the wire: show its opening toss
                 note_toss(&mut *app);
             } else {
                 n.pending_state = Some(*g);
                 // if the game already started, step straight in
                 want_autostart = true;
+            }
+        }
+        NetEvent::Ended(m) => {
+            // too few players left: the room's game is over. Leave it right
+            // away with the reason as a passive notice; the room survives in
+            // the lobby for a new game.
+            n.popup = Some(NetPopup::Ended(m));
+            n.started = false;
+            if n.net_active {
+                n.net_active = false;
+                n.screen = NetScreen::Panel;
+                app.game = None;
+                app.anim = None;
+                app.focus = 0.0;
+                app.last_move = None;
+                trade_clear(app);
             }
         }
         NetEvent::Err(m) => {
@@ -1987,7 +2043,9 @@ fn main() {
                 // ---- popup: modal over the menu, kind-aware ----
                 let kind_join = matches!(app.net.popup, Some(NetPopup::Joined(_)));
                 let kind_resume = matches!(app.net.popup, Some(NetPopup::ResumeSaved));
-                let passive = matches!(app.net.popup, Some(NetPopup::Waiting) | Some(NetPopup::Started));
+                let passive = matches!(app.net.popup,
+                    Some(NetPopup::Waiting) | Some(NetPopup::Started)
+                        | Some(NetPopup::Ended(_)) | Some(NetPopup::Left(_)));
                 let hov = mpos.and_then(|(mx, my)| ui::net_popup_hit(mx, my, W, H));
                 if mouse_clicked || (passive && !window.get_keys_pressed(KeyRepeat::No).is_empty()) {
                     if kind_join && hov == Some(ui::NetPopupAction::Join) { net_enter_game(&mut app); }
@@ -2220,7 +2278,9 @@ fn main() {
             if app.net.popup.is_some() {
                 let kind_resume = matches!(app.net.popup, Some(NetPopup::ResumeSaved));
                 let kind_trade = matches!(app.net.popup, Some(NetPopup::TradeOffer { .. }));
-                let passive = matches!(app.net.popup, Some(NetPopup::Waiting) | Some(NetPopup::Started));
+                let passive = matches!(app.net.popup,
+                    Some(NetPopup::Waiting) | Some(NetPopup::Started)
+                        | Some(NetPopup::Ended(_)) | Some(NetPopup::Left(_)));
                 if passive && !window.get_keys_pressed(KeyRepeat::No).is_empty() {
                     app.net.popup = None;
                 } else if !passive {
@@ -2303,7 +2363,9 @@ fn main() {
             };
             if mouse_clicked {
                 // a passive notice swallows the click and disappears
-                if matches!(app.net.popup, Some(NetPopup::Waiting) | Some(NetPopup::Started))
+                if matches!(app.net.popup,
+                    Some(NetPopup::Waiting) | Some(NetPopup::Started)
+                        | Some(NetPopup::Ended(_)) | Some(NetPopup::Left(_)))
                     && !matches!(ihit, IHit::NetPopup(_))
                 {
                     app.net.popup = None;

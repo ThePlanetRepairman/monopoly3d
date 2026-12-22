@@ -120,6 +120,11 @@ pub struct Player {
     pub jail_cards: u32,
     pub alive: bool,
     pub bankrupt_turn: u32,
+    /// dropped out of a network game mid-play (connection gone): out of play
+    /// like a bankrupt player, but the lobby seat is freed and the bank
+    /// repossesses everything they owned
+    #[serde(default)]
+    pub gone: bool,
 }
 
 impl Player {
@@ -284,6 +289,7 @@ impl Game {
                 jail_cards: 0,
                 alive: true,
                 bankrupt_turn: 0,
+                gone: false,
             });
         }
         let mut g = Game {

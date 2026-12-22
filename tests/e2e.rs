@@ -620,3 +620,88 @@ async fn opening_toss_decides_first_turn_in_network_game() {
     assert!(g.log.iter().any(|l| l == &format!("{} TAKES THE FIRST TURN!", winner)),
         "toss winner not announced");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_player_is_removed_and_solo_game_ends() {
+    // a distinct port per test so parallel runs never collide
+    let port = 20000 + ((std::process::id() + 12343) % 20000);
+    let _server = ServerGuard(std::process::Command::new(env!("CARGO_BIN_EXE_monopoly3d-server"))
+        .args(["--bind", &format!("127.0.0.1:{}", port)])
+        .env("MONOPOLY_SEED", "9")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create("/tmp/srv_e2e_drop.log").unwrap())
+        .spawn()
+        .unwrap());
+
+    let url = format!("ws://127.0.0.1:{}", port);
+    let (_, _) = loop {
+        match connect_async(&url).await {
+            Ok(x) => break x,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+
+    let (mut a, _) = connect_async(&url).await.unwrap();
+    a.send(text(&C2S::Host { name: "Host".into(), game: "Drop Room".into() })).await.unwrap();
+    match read_s2c(&mut a).await {
+        Some(S2C::Welcome { .. }) => {}
+        other => panic!("expected welcome, got {}", serde_json::to_string(&other).unwrap()),
+    }
+    a.send(text(&C2S::Players { n: 3 })).await.unwrap();
+    let (mut b, _) = connect_async(&url).await.unwrap();
+    b.send(text(&C2S::Join { room: "drop room".into(), name: "Guest".into(), token: None })).await.unwrap();
+    match read_s2c(&mut b).await {
+        Some(S2C::Welcome { seat: 1, .. }) => {}
+        other => panic!("joiner welcome failed: {}", serde_json::to_string(&other).unwrap()),
+    }
+    let (mut c, _) = connect_async(&url).await.unwrap();
+    c.send(text(&C2S::Join { room: "drop room".into(), name: "Third".into(), token: None })).await.unwrap();
+    match read_s2c(&mut c).await {
+        Some(S2C::Welcome { seat: 2, .. }) => {}
+        other => panic!("third welcome failed: {}", serde_json::to_string(&other).unwrap()),
+    }
+    // lobby full + everyone ready -> the game starts on the host's intent
+    a.send(text(&C2S::Start)).await.unwrap();
+    let mut started = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while started.is_none() && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), read_s2c(&mut a)).await {
+            Ok(Some(S2C::State { game })) if game.players.len() == 3 => started = Some(game),
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    let started = started.expect("game never started");
+    assert!(started.players.iter().all(|p| p.alive), "game must start with everyone in play");
+
+    // Guest drops mid-game: he is REMOVED (gone + out of play) and the game
+    // must NOT end while two players remain
+    drop(b);
+    let mut gone_state = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while gone_state.is_none() && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), read_s2c(&mut a)).await {
+            Ok(Some(S2C::State { game })) if game.players[1].gone => gone_state = Some(game),
+            Ok(Some(S2C::Ended { .. })) => panic!("game ended with two players still in it"),
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    let gs = gone_state.expect("no state with a removed player arrived");
+    assert!(!gs.players[1].alive, "the removed player must also be out of play");
+    assert!(gs.players[0].alive && gs.players[2].alive, "the others stay in play");
+
+    // Third drops as well: with a single player left the game ENDS
+    drop(c);
+    let mut ended = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while ended.is_none() && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), read_s2c(&mut a)).await {
+            Ok(Some(S2C::Ended { reason })) => ended = Some(reason),
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    let reason = ended.expect("no Ended message after the last drop");
+    assert!(reason.contains("Third"), "reason should name the last leaver: {}", reason);
+}

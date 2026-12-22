@@ -114,6 +114,9 @@ pub enum S2C {
     /// LEFT") so the target's offer popup can close.
     TradeResult { ok: bool, m: String, from: usize },
     State { game: Game },
+    /// The room's network game ended early because too few players remained
+    /// after a drop. Passes the reason to the clients.
+    Ended { reason: String },
     Err { m: String },
     Pong,
 }

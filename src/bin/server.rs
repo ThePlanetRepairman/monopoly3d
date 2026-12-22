@@ -342,6 +342,64 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browse
                     }
                 }
             }
+            // mid-game drop: the player is OUT of the game - token and
+            // scoreboard entry removed, properties repossessed by the bank -
+            // instead of being driven by the AI policy (old behaviour)
+            let mut leaver_left = false;
+            if let Some(g) = room.game.as_mut() {
+                if let Some(p) = g.players.get_mut(seat) {
+                    if p.alive {
+                        p.gone = true;
+                        p.alive = false;
+                        p.cash = 0;
+                        leaver_left = true;
+                    }
+                }
+            }
+            if leaver_left {
+                // mutate, then broadcast outside the mutable borrow
+                let plan = room.game.as_mut().map(|g| {
+                    let name = g.players[seat].name.clone();
+                    g.log(format!("{} LEFT THE GAME", name));
+                    // the bank repossesses everything the leaver owned
+                    for i in 0..BOARD.len() {
+                        if g.owner[i] == Some(seat) {
+                            g.owner[i] = None;
+                            g.houses[i] = 0;
+                            g.mortgaged[i] = false;
+                        }
+                    }
+                    // an auction the leaver steers or could win cannot run on
+                    if let Some(a) = &g.auction {
+                        if a.turn == seat || a.high_bidder == Some(seat) {
+                            g.auction = None;
+                            g.phase = Phase::Roll;
+                            g.awaiting_end = true;
+                            g.log("AUCTION CANCELLED - PLAYER LEFT".to_string());
+                        }
+                    }
+                    // a turn still in the leaver's hands passes on
+                    if g.current == seat {
+                        g.next_player();
+                    }
+                    trim_log(g);
+                    g.seq += 1;
+                    let left = g.players.iter().filter(|p| p.alive).count();
+                    (g.clone(), left, name)
+                });
+                if let Some((state, left, name)) = plan {
+                    room.broadcast(&S2C::State { game: state });
+                    if left <= 1 {
+                        room.broadcast(&S2C::Ended {
+                            reason: format!("{} LEFT - FEWER THAN TWO PLAYERS REMAIN", name),
+                        });
+                        room.started = false;
+                        room.game = None;
+                    }
+                }
+                // a mid-game leaver frees the seat for the lobby again
+                room.seats[seat].name = None;
+            }
         }
     }
     drop(rooms);
@@ -1047,17 +1105,26 @@ async fn ai_driver(rooms: Rooms) {
                     room.ai_next = None;
                     continue;
                 }
-                // a seat whose client dropped mid-game (tx gone) is played
-                // by the AI policy until the player reconnects - otherwise
-                // the whole game would freeze waiting for an action that
-                // can never arrive (AFK players dropped by the idle timeout
-                // are handled by the same path)
-                let cur_gone = room.seats.get(g.current).map(|s| s.tx.is_none()).unwrap_or(false);
+                // a dropped player is OUT of the game (the disconnect handler
+                // removes them); their turn passes on instead of being driven
+                // by the AI policy. This is the safety net for a seat that
+                // vanished between ticks.
+                let cur_gone = room.seats.get(g.current).map(|s| s.tx.is_none()).unwrap_or(false)
+                    || !g.players.get(g.current).map(|p| p.alive).unwrap_or(true);
                 // during an auction the acting seat is auction.turn, which is
                 // not necessarily g.current: an AI bidder must be driven too
                 let auc_ai = g.phase == Phase::Auction
                     && g.auction.as_ref().map(|a| g.players[a.turn].is_ai()).unwrap_or(false);
-                if g.cur().is_ai() || cur_gone || auc_ai {
+                if cur_gone {
+                    let due = room.ai_next.unwrap_or(now);
+                    if now >= due {
+                        g.next_player();
+                        trim_log(g);
+                        room.ai_next = Some(now + Duration::from_millis(700));
+                        g.seq += 1;
+                        to_broadcast.push((code.clone(), S2C::State { game: g.clone() }));
+                    }
+                } else if g.cur().is_ai() || auc_ai {
                     let due = room.ai_next.unwrap_or(now);
                     if now >= due {
                         g.ai_next_action();
