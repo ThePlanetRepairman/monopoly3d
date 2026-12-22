@@ -316,8 +316,8 @@ pub mod ig {
     }
 
     /// House-rules menu (modal card, centered).
-    pub const RULES_ROWS: usize = 3;
-    pub fn rules_card(w: usize, h: usize) -> (i64, i64, i64, i64) { (w as i64 / 2 - 260, h as i64 / 2 - 170, 520, 340) }
+    pub const RULES_ROWS: usize = 4;
+    pub fn rules_card(w: usize, h: usize) -> (i64, i64, i64, i64) { (w as i64 / 2 - 260, h as i64 / 2 - 202, 520, 404) }
     pub fn rules_row(i: usize, w: usize, h: usize) -> (i64, i64, i64, i64) {
         let (x, y, _, _) = rules_card(w, h);
         (x + 24, y + 64 + i as i64 * 64, 472, 52)
@@ -982,9 +982,10 @@ pub fn draw_rules_menu(fb: &mut [u32], w: usize, h: usize, rules: &Rules, ihit: 
         "AUCTIONS (OFFICIAL: DECLINED LOTS GO TO AUCTION)",
         "EXTRA $200 WHEN LANDING EXACTLY ON GO",
         "UNLIMITED HOUSING (BANK HAS 32 HOUSES / 12 HOTELS)",
+        "UNEVEN BUILDING ALLOWED (SKIP EVEN-BUILD RULE)",
     ];
-    let on = [rules.auctions, rules.go_landing_bonus, rules.unlimited_housing];
-    for i in 0..3 {
+    let on = [rules.auctions, rules.go_landing_bonus, rules.unlimited_housing, rules.allow_uneven_build];
+    for i in 0..4 {
         let (rx, ry, rrw, rrh) = ig::rules_row(i, w, h);
         let hov = ihit == IHit::RulesRow(i);
         let (mut top, mut bot) = if on[i] {

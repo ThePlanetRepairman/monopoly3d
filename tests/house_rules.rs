@@ -180,3 +180,28 @@ fn hotel_sell_returns_four_houses_from_bank() {
     assert_eq!(g2.houses_built(), 30);
     assert!(!g2.sell_house(0, 1), "bank has no houses left to return");
 }
+
+#[test]
+fn even_build_rule_and_uneven_option() {
+    let mut g = Game::new([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 2, 11);
+    g.owner[1] = Some(0);
+    g.owner[3] = Some(0);
+    assert!(g.build_house(0, 1));                 // [1,0]
+    assert!(!g.build_house(0, 1), "even-build: 2-0 is not allowed");
+    assert!(g.build_house(0, 3));                 // [1,1]
+    assert!(g.build_house(0, 1));                 // [2,1]
+    assert!(g.build_house(0, 3));                 // [2,2]
+    assert!(g.build_house(0, 1));                 // [3,2]
+    assert!(!g.build_house(0, 1), "even-build: hotel beside a 2 is not allowed");
+    assert!(g.build_house(0, 3));                 // [3,3]
+    assert!(g.build_house(0, 1));                 // [4,3] hotel + 3 is even
+    // a hotel beside empty lots is the classic violation
+    let mut g2 = Game::new([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 2, 11);
+    g2.owner[1] = Some(0);
+    g2.owner[3] = Some(0);
+    g2.houses[1] = 4;
+    assert!(!g2.build_house(0, 3), "hotel + empty lot violates even-build");
+    // the house rule turns it off
+    g2.rules.allow_uneven_build = true;
+    assert!(g2.build_house(0, 3), "uneven building house rule allows it");
+}

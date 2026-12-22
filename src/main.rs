@@ -89,14 +89,18 @@ fn toggle_rules(app: &mut App, row: usize) {
         match row {
             0 => r.auctions = !r.auctions,
             1 => r.go_landing_bonus = !r.go_landing_bonus,
-            _ => r.unlimited_housing = !r.unlimited_housing,
+            2 => r.unlimited_housing = !r.unlimited_housing,
+            3 => r.allow_uneven_build = !r.allow_uneven_build,
+            _ => {}
         }
         net_send(app, NetCmd::SetRules(r));
     } else {
         match row {
             0 => app.rules.auctions = !app.rules.auctions,
             1 => app.rules.go_landing_bonus = !app.rules.go_landing_bonus,
-            _ => app.rules.unlimited_housing = !app.rules.unlimited_housing,
+            2 => app.rules.unlimited_housing = !app.rules.unlimited_housing,
+            3 => app.rules.allow_uneven_build = !app.rules.allow_uneven_build,
+            _ => {}
         }
     }
 }
@@ -1488,7 +1492,7 @@ fn screenshot_rules(path: &str) {
         ui::draw_setup(&mut fb, W, H, 3, &kinds, 0, g.language, ui::Hit::None, 0.35, true);
         let lobby = [Some("GUEST".to_string()), Some("ANNA".to_string()), None, None];
         let ready = [true, false, false, false];
-        let rules = Rules { auctions: true, go_landing_bonus: true, unlimited_housing: false };
+        let rules = Rules { auctions: true, go_landing_bonus: true, unlimited_housing: false, allow_uneven_build: false };
         let view = ui::NetPanelView {
             room: "Friday Night", seat: 0, host_seat: 0, host: true, started: false,
             max_players: 3, net_active: false, status: "WAITING FOR PLAYERS", status_err: false,
@@ -2452,6 +2456,8 @@ fn main() {
             // ---- build / sell menu keyboard ----
             if window.is_key_pressed(Key::B, KeyRepeat::No) && human_turn && !anim_active
                 && !app.trade.open && app.net.popup.is_none()
+                && (!app.net.net_active
+                    || app.game.as_ref().map(|g| g.current == app.net.seat).unwrap_or(false))
                 && app.game.as_ref().map(|g| g.phase != Phase::Auction).unwrap_or(false) {
                 let openable = app.game.as_ref()
                     .map(|g| !g.build_menu_spaces(g.current).is_empty())
@@ -2669,10 +2675,13 @@ fn main() {
                 }
                 if app.mort_menu {
                     ui::draw_mortgage_panel(&mut fb, W, H, g, app.mort_sel, ihit);
-                    if app.build_menu {
-                        if let Some(g) = app.game.as_ref() {
-                            ui::draw_build_menu(&mut fb, W, H, g, ihit);
-                        }
+                }
+                // the build menu is its own modal - it must NOT hide inside
+                // the mortgage menu, or it never shows on its own (network
+                // games hit this because the mortgage menu never opens there)
+                if app.build_menu {
+                    if let Some(g) = app.game.as_ref() {
+                        ui::draw_build_menu(&mut fb, W, H, g, ihit);
                     }
                 }
                 if app.trade.open {

@@ -405,9 +405,21 @@ impl Game {
             if h < 3 && self.houses_built() >= HOUSE_SUPPLY { return false; }
             if h == 3 && self.hotels_built() >= HOTEL_SUPPLY { return false; }
         }
-        // even-build rule: no property in group may have more than +1 houses
-        for i in 0..40 {
-            if BOARD[i].group == Some(g) && self.houses[i] > h + 1 { return false; }
+        // official even-build rule: after the build, no lot in the group may
+        // differ by more than one building from another (2-2-3 or 0-0-1 are
+        // fine; 2-0-0, or a hotel beside empty lots, are not). The house
+        // rule "uneven building" switches it off.
+        if !self.rules.allow_uneven_build {
+            let mut lo = 4u8;
+            let mut hi = 0u8;
+            for i in 0..40 {
+                if BOARD[i].group == Some(g) {
+                    let lvl = if i == space { h + 1 } else { self.houses[i] };
+                    if lvl < lo { lo = lvl; }
+                    if lvl > hi { hi = lvl; }
+                }
+            }
+            if hi - lo > 1 { return false; }
         }
         true
     }
@@ -481,8 +493,10 @@ impl Game {
         let v = self.houses[space];
         if v == 0 { return false; }
         let g = t.group.unwrap();
-        for i in 0..40 {
-            if BOARD[i].group == Some(g) && i != space && self.houses[i] > v { return false; }
+        if !self.rules.allow_uneven_build {
+            for i in 0..40 {
+                if BOARD[i].group == Some(g) && i != space && self.houses[i] > v { return false; }
+            }
         }
         true
     }
@@ -1395,11 +1409,16 @@ pub struct Rules {
     pub go_landing_bonus: bool,
     /// House rule: ignore the bank supply cap (32 houses / 12 hotels).
     pub unlimited_housing: bool,
+    /// House rule: allow uneven building - skip the official even-build
+    /// rule that no lot in a colour group may differ by more than one
+    /// building from its mates. Off by default: official even-build applies.
+    #[serde(default)]
+    pub allow_uneven_build: bool,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Rules { auctions: true, go_landing_bonus: false, unlimited_housing: false }
+        Rules { auctions: true, go_landing_bonus: false, unlimited_housing: false, allow_uneven_build: false }
     }
 }
 
