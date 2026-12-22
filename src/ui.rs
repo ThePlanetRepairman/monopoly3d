@@ -1828,8 +1828,9 @@ pub fn draw_net_panel(fb: &mut [u32], w: usize, h: usize, v: &NetPanelView,
             1, GOLD);
     }
 
-    // seats
-    for i in 0..4 {
+    // seats: only the rows of the current player count (a 2- or 3-player
+    // room must not show a fourth empty slot that looks like a missing player)
+    for i in 0..v.max_players.min(4) {
         let sy = y + 92 + i as i64 * 54;
         let (sx, sw, sh) = (x + 28, rw - 56, 46);
         let name = v.lobby.get(i).and_then(|s| s.as_ref());

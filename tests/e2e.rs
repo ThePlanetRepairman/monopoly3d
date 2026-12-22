@@ -705,3 +705,93 @@ async fn dropped_player_is_removed_and_solo_game_ends() {
     let reason = ended.expect("no Ended message after the last drop");
     assert!(reason.contains("Third"), "reason should name the last leaver: {}", reason);
 }
+
+/// Read messages from a client until a Lobby event satisfies `want`;
+/// panics (and fails the test) when the deadline passes.
+async fn lobby_until<S, F>(s: &mut S, want: F) -> Vec<Option<String>>
+where
+    S: StreamExt<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    F: Fn(&[Option<String>]) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), read_s2c(s)).await {
+            Ok(Some(S2C::Lobby { seats, .. })) if want(&seats) => return seats,
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    panic!("no matching lobby broadcast arrived");
+}
+
+fn named_count(seats: &[Option<String>], name: &str) -> usize {
+    seats.iter().filter(|s| s.as_deref() == Some(name)).count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ghost_seats_freed_and_empty_room_removed() {
+    let port = 20000 + ((std::process::id() + 15551) % 20000);
+    let _server = ServerGuard(std::process::Command::new(env!("CARGO_BIN_EXE_monopoly3d-server"))
+        .args(["--bind", &format!("127.0.0.1:{}", port)])
+        .env("MONOPOLY_SEED", "11")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create("/tmp/srv_e2e_ghost.log").unwrap())
+        .spawn()
+        .unwrap());
+    let url = format!("ws://127.0.0.1:{}", port);
+    let (_, _) = loop {
+        match connect_async(&url).await {
+            Ok(x) => break x,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+
+    let (mut a, _) = connect_async(&url).await.unwrap();
+    a.send(text(&C2S::Host { name: "Ghost Host".into(), game: "Ghost Room".into() })).await.unwrap();
+    a.send(text(&C2S::Players { n: 3 })).await.unwrap();
+    let (mut b, _) = connect_async(&url).await.unwrap();
+    b.send(text(&C2S::Join { room: "ghost room".into(), name: "playertwee".into(), token: None })).await.unwrap();
+    let (mut c, _) = connect_async(&url).await.unwrap();
+    c.send(text(&C2S::Join { room: "ghost room".into(), name: "playerdrie".into(), token: None })).await.unwrap();
+    let seats = lobby_until(&mut a, |s| named_count(s, "playerdrie") == 1).await;
+    assert_eq!(seats[2].as_deref(), Some("playerdrie"), "third joiner must sit in seat 2");
+
+    // drei drops in the LOBBY: the freed seat must show as empty, not keep a
+    // ghost name (a ghost name made the ready gate wait forever and let the
+    // same player occupy two seats after a token-less rejoin)
+    drop(c);
+    let seats = lobby_until(&mut a, |s| named_count(s, "playerdrie") == 0).await;
+    assert!(seats[2].is_none(), "the dropped player's seat must be freed");
+
+    // rejoin WITHOUT a token: exactly one drei seat again, in seat 2
+    let (mut c2, _) = connect_async(&url).await.unwrap();
+    c2.send(text(&C2S::Join { room: "ghost room".into(), name: "playerdrie".into(), token: None })).await.unwrap();
+    let seats = lobby_until(&mut a, |s| s[2].is_some() && named_count(s, "playerdrie") == 1).await;
+    assert_eq!(seats[2].as_deref(), Some("playerdrie"));
+    assert!(seats[3].is_none(), "a rejoin must not add a second seat for the same player");
+
+    // everyone leaves: the room must vanish from the game list AT ONCE and
+    // free its name for a new hosting
+    drop(a);
+    drop(b);
+    drop(c2);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (mut d, _) = connect_async(&url).await.unwrap();
+    d.send(text(&C2S::List)).await.unwrap();
+    let mut rooms = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while rooms.is_none() && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), read_s2c(&mut d)).await {
+            Ok(Some(S2C::Rooms { games })) => rooms = Some(games),
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    let games = rooms.expect("no room list answer");
+    assert!(games.is_empty(), "an empty room must not stay listed: {} rooms", games.len());
+    d.send(text(&C2S::Host { name: "Ghost Host".into(), game: "Ghost Room".into() })).await.unwrap();
+    match read_s2c(&mut d).await {
+        Some(S2C::Welcome { .. }) => {}
+        other => panic!("the freed name must allow a new hosting: {}", serde_json::to_string(&other).unwrap()),
+    }
+}

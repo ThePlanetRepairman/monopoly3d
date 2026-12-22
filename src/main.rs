@@ -938,7 +938,12 @@ fn net_host_game(app: &mut App) {
     let name = net_player_name_of(n);
     n.status = format!("HOSTING '{}' ...", game);
     n.status_err = false;
-    if let Some(c) = n.client.as_ref() { c.send(NetCmd::HostGame { name, game }); }
+    if let Some(c) = n.client.as_ref() {
+        c.send(NetCmd::HostGame { name, game });
+        // the room should open with the player count chosen in the menu,
+        // not the server default of 2 (messages stay in send order)
+        c.send(NetCmd::Players(app.count));
+    }
 }
 
 fn net_join_game(app: &mut App) {

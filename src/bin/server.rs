@@ -327,7 +327,7 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browse
     // on disconnect: keep the seat (token) so the player can reconnect,
     // but drop the live channel
     let mut rooms = rooms.lock().await;
-    if let (Some(code), Some(seat)) = (&conn.room, conn.seat) {
+    let empty_room = if let (Some(code), Some(seat)) = (&conn.room, conn.seat) {
         if let Some(room) = rooms.get_mut(code) {
             room.seats[seat].tx = None;
             // a disconnected player is never "ready" for the start gate
@@ -400,7 +400,33 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browse
                 // a mid-game leaver frees the seat for the lobby again
                 room.seats[seat].name = None;
             }
+            // ANY leaver frees the seat name: a ghost name in a dead seat
+            // made the lobby show the player twice, made the ready gate wait
+            // for a seat nobody lives in any more, and could fill a room
+            // that no longer has a single live player ("room is full").
+            // The token stays so a reconnect reclaims exactly this seat.
+            room.seats[seat].name = None;
+            // tell the survivors right away: without this broadcast the
+            // remaining clients keep showing the dropped seat until some
+            // other event happens to refresh them. Only while the room is
+            // still in the lobby: a Lobby{started:false} broadcast to clients
+            // in a running game would read as "host restarted" and kick them
+            // out (mid-game drops are carried by the State broadcast).
+            if !room.started {
+                room.broadcast(&room.lobby_msg());
+            }
+            (!room.seats.iter().any(|s| s.tx.is_some())).then(|| code.clone())
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(code) = empty_room {
+        // the last live player left: the room is gone at once instead of
+        // lingering in the game list for the whole ROOM_TTL_SECS
+        rooms.remove(&code);
+        eprintln!("[{}] room removed: the last player left", addr);
     }
     drop(rooms);
     browses.lock().await.retain(|(i, _)| *i != my_id);
@@ -560,7 +586,7 @@ async fn handle_message(
             };
             let seat = match seat {
                 Some(s) => s,
-                None => match room.seats.iter().position(|s| s.name.is_none()) {
+                None => match room.seats.iter().enumerate().position(|(i, s)| i < room.max_players && s.name.is_none()) {
                     Some(s) => s,
                     None => {
                         send(S2C::Err { m: "room is full".into() });
