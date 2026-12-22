@@ -179,7 +179,7 @@ pub mod layout {
     pub const MX1: i64 = 940;
     pub fn chip(i: usize) -> (i64, i64, i64, i64) { (600 + (i - 2) as i64 * 76, 208, 64, 56) }
     pub fn row(i: usize) -> (i64, i64, i64, i64) { (MX0 + 24, 296 + i as i64 * 78, 552, 68) }
-    pub fn pill(i: usize) -> (i64, i64, i64, i64) { let (x, y, w, h) = row(i); (x + w - 190, y + 10, 176, 48) }
+    pub fn pill(i: usize) -> (i64, i64, i64, i64) { let (x, y, w, _h) = row(i); (x + w - 190, y + 10, 176, 48) }
     // bottom edge of the last player row (rows start at 296, 78px each)
     pub fn rows_end(count: usize) -> i64 { 296 + count as i64 * 78 }
     pub fn lang(i: usize, count: usize) -> (i64, i64, i64, i64) { (444 + i as i64 * 100, rows_end(count) + 32, 84, 48) }
@@ -2017,14 +2017,19 @@ pub fn draw_shoutbox(fb: &mut [u32], w: usize, h: usize, msgs: &[(String, String
 
 /// Small "network waiting" status strip drawn at the top of the screen while
 /// a LOCAL game runs in the background of a connected lobby.
-pub fn draw_net_strip(fb: &mut [u32], w: usize, h: usize, line: &str, t: f32) {
+/// Rect of the green network-waiting strip. Shared by the drawing code and
+/// the click test so the clickable area can never disagree with the pixels.
+pub fn net_strip_rect(line: &str) -> (i64, i64, i64, i64) {
     let tw = line.len() as i64 * 6 + 40;
     // top-LEFT, just under the prompt pill row (which ends at y=48)
-    let x = 12;
-    let y = 54;
+    (12, 54, tw, 26)
+}
+
+pub fn draw_net_strip(fb: &mut [u32], w: usize, h: usize, line: &str, t: f32) {
+    let (x, y, tw, th) = net_strip_rect(line);
     let pulse = 0.5 + 0.5 * (t * 2.0).sin();
     let bg = mix(rgb(14, 20, 38), rgb(24, 58, 42), pulse * 0.5);
-    gloss_rect(fb, w, h, x, y, tw, 26, 8, bg, rgb(8, 12, 24), rgb(110, 190, 140));
+    gloss_rect(fb, w, h, x, y, tw, th, 8, bg, rgb(8, 12, 24), rgb(110, 190, 140));
     text_center_shadow(fb, w, h, x + tw / 2, y + 9, line, 1, rgb(200, 240, 210));
 }
 

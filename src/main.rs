@@ -91,7 +91,18 @@ fn escape_press(app: &mut App) -> bool {
         trade_clear(app);
         return false;
     }
-    // 2) in play (local or net) abandon back to the start menu
+    // 2) a running local game next to a live network session: park the local
+    //    game in the save slot and open the lobby panel - the connection SURVIVES
+    if app.game.is_some() && app.net.connected && !app.net.net_active {
+        park_local_for_net(app);
+        return false;
+    }
+    // 3) lobby panel open: close it back to the menu, the connection lives on
+    if app.net.connected && !app.net.net_active && app.net.screen == NetScreen::Panel {
+        app.net.screen = NetScreen::Off;
+        return false;
+    }
+    // 4) in play (local or net) abandon back to the start menu
     if app.game.is_some() || app.net.net_active || app.net.connected {
         if app.net.connected {
             net_disconnect(app);
@@ -104,8 +115,43 @@ fn escape_press(app: &mut App) -> bool {
         trade_clear(app);
         return false;
     }
-    // 3) nothing to abandon: quitting is allowed
+    // 5) nothing to abandon: quitting is allowed
     true
+}
+
+/// The green "network waiting" strip line shown over a local game. One
+/// source of truth for the draw code, the click test and the hover state.
+fn net_waiting_line(app: &App) -> String {
+    let rc = app.net.ready_count();
+    if rc >= app.net.max_players {
+        format!("NETWORK: '{}' - ALL PLAYERS READY", app.net.room)
+    } else {
+        format!("NETWORK: '{}' - WAITING FOR PLAYERS ({}/{})", app.net.room, rc, app.net.max_players)
+    }
+}
+
+/// Park a running local game into the save slot and open the lobby panel.
+/// The network connection is kept alive (strip click + Escape use this).
+fn park_local_for_net(app: &mut App) {
+    if let Some(loc) = app.game.take() {
+        app.local_saved = Some(loc);
+    }
+    app.anim = None;
+    app.focus = 0.0;
+    app.last_move = None;
+    app.mort_menu = false;
+    app.build_menu = false;
+    app.opt_open = false;
+    trade_clear(app);
+    app.net.screen = NetScreen::Panel;
+    app.net.popup = None;
+}
+
+/// "Later" on the resume popup: keep the parked game, just close the popup.
+/// (The old behaviour threw the save away; it now re-offers on the menu.)
+fn net_keep_saved(app: &mut App) {
+    app.net.popup = None;
+    app.resume_prompt_t = app.time;
 }
 
 /// Cycle the free-parking house rule: tax pot -> bank bonus -> official.
@@ -215,6 +261,8 @@ struct App {
     net: NetState,
     /// A local game paused because the network game took over.
     local_saved: Option<Game>,
+    /// app.time of the last resume-popup offer/dismiss (re-offer cooldown)
+    resume_prompt_t: f32,
     keyq: KeyChars,
     anim: Option<MoveAnim>,
     /// Seconds the current player has stood on a buyable property with the
@@ -603,10 +651,10 @@ impl NetState {
             Some(NetPopup::ResumeSaved) => Some(PopupText {
                 title: "SAVED GAME",
                 l1: "A LOCAL GAME IS SAVED".into(),
-                l2: "RESUME IT OR DISCARD IT?".into(),
+                l2: "RESUME IT NOW OR KEEP IT FOR LATER?".into(),
                 buttons: true,
                 b0: "RESUME LOCAL GAME",
-                b1: "DISCARD",
+                b1: "KEEP FOR LATER",
                 l3: None,
             }),
             Some(NetPopup::TradeOffer { ref l1, ref l2, ref l3, .. }) => Some(PopupText {
@@ -752,6 +800,8 @@ fn net_panel_action(app: &mut App, a: ui::NetPanelAction) {
 fn net_resume_saved(app: &mut App) {
     if let Some(g) = app.local_saved.take() {
         app.game = Some(g);
+        // the resumed game owns the screen: no lobby panel on top of it
+        app.net.screen = NetScreen::Off;
         app.anim = None;
         app.focus = 0.0;
         app.mort_menu = false; app.build_menu = false;
@@ -764,10 +814,7 @@ fn net_resume_saved(app: &mut App) {
     app.net.popup = None;
 }
 
-fn net_discard_saved(app: &mut App) {
-    app.local_saved = None;
-    app.net.popup = None;
-}
+
 
 fn net_enter_game(app: &mut App) {
     if let Some(g) = app.net.pending_state.take() {
@@ -1155,6 +1202,14 @@ fn net_poll(app: &mut App) {
         if let Some(p) = app.net.offer_wait.take() {
             app.net.popup = Some(p);
         }
+    }
+    // a parked local game stays findable: on the main menu, re-offer the
+    // resume popup (at most once per 25 s) until the player takes it back
+    if app.local_saved.is_some() && app.game.is_none() && app.net.popup.is_none()
+        && app.net.screen == NetScreen::Off && app.time - app.resume_prompt_t > 25.0
+    {
+        app.net.popup = Some(NetPopup::ResumeSaved);
+        app.resume_prompt_t = app.time;
     }
     // keepalive so NATs/firewalls don't drop the connection
     if app.net.client.is_some() && app.time - app.net.last_ping > 5.0 {
@@ -1663,6 +1718,7 @@ fn main() {
         trade: TradeState::fresh(),
         net: NetState::fresh(),
         local_saved: None,
+        resume_prompt_t: 0.0,
         keyq: KeyChars::default(),
         anim: None,
         buy_wait: 0.0,
@@ -1936,7 +1992,7 @@ fn main() {
                 if mouse_clicked || (passive && !window.get_keys_pressed(KeyRepeat::No).is_empty()) {
                     if kind_join && hov == Some(ui::NetPopupAction::Join) { net_enter_game(&mut app); }
                     else if kind_resume && hov == Some(ui::NetPopupAction::Join) { net_resume_saved(&mut app); }
-                    else if kind_resume && hov == Some(ui::NetPopupAction::Later) { net_discard_saved(&mut app); }
+                    else if kind_resume && hov == Some(ui::NetPopupAction::Later) { net_keep_saved(&mut app); }
                     else { app.net.popup = None; }
                 }
                 if !passive {
@@ -1944,7 +2000,7 @@ fn main() {
                         if kind_resume { net_resume_saved(&mut app); } else { net_enter_game(&mut app); }
                     }
                     if window.is_key_pressed(Key::N, KeyRepeat::No) && kind_resume {
-                        net_discard_saved(&mut app);
+                        net_keep_saved(&mut app);
                     }
                 }
             } else if nsc == NetScreen::Menu {
@@ -2179,7 +2235,7 @@ fn main() {
                             net_send(&mut app, NetCmd::TradeResp { ok: false });
                             app.net.popup = None;
                         } else {
-                            net_discard_saved(&mut app);
+                            net_keep_saved(&mut app);
                         }
                     }
                 }
@@ -2251,6 +2307,19 @@ fn main() {
                     && !matches!(ihit, IHit::NetPopup(_))
                 {
                     app.net.popup = None;
+                }
+                // clicking the green network strip parks the local game and
+                // opens the lobby panel - the connection stays alive
+                if app.game.is_some() && !buy_showing && app.net.connected
+                    && !app.net.net_active && !app.net.lobby.is_empty()
+                    && !app.net.started && app.net.popup.is_none()
+                {
+                    if let Some((mx, my)) = mpos {
+                        let (sx, sy, sw, sh) = ui::net_strip_rect(&net_waiting_line(&app));
+                        if mx >= sx && mx < sx + sw && my >= sy && my < sy + sh {
+                            park_local_for_net(&mut app);
+                        }
+                    }
                 }
                 match ihit {
                     IHit::Buy => {
@@ -2436,7 +2505,7 @@ fn main() {
                                 net_send(&mut app, NetCmd::TradeResp { ok: true });
                                 app.net.popup = None;
                             }
-                            (_, true, _, ui::NetPopupAction::Later) => net_discard_saved(&mut app),
+                            (_, true, _, ui::NetPopupAction::Later) => net_keep_saved(&mut app),
                             (_, _, true, ui::NetPopupAction::Later) => {
                                 net_send(&mut app, NetCmd::TradeResp { ok: false });
                                 app.net.popup = None;
@@ -2760,12 +2829,7 @@ fn main() {
                 // lobby waits for the other players
                 // (hidden while the buy card is up: both live in the top band)
                 if !app.net.net_active && app.net.connected && !app.net.lobby.is_empty() && !app.net.started && !buy_showing {
-                    let rc = app.net.ready_count();
-                    let line = if rc >= app.net.max_players {
-                        format!("NETWORK: '{}' - ALL PLAYERS READY", app.net.room)
-                    } else {
-                        format!("NETWORK: '{}' - WAITING FOR PLAYERS ({}/{})", app.net.room, rc, app.net.max_players)
-                    };
+                    let line = net_waiting_line(&app);
                     ui::draw_net_strip(&mut fb, W, H, &line, app.time);
                 }
                 if shoutbox_visible(&app) {
