@@ -62,3 +62,14 @@ game-over, and shuts everything down.
 * `src/bin/server.rs` - tokio + tungstenite authoritative server, rooms,
   lobby codes, AI driver, rate limiting
 * `src/main.rs` + `src/render.rs` - software 3D renderer and SDL2 client
+
+## Pre-compiled binaries (x86-64 Linux)
+
+Ready-made client and server for v0.6.1 are attached to the [v0.6.1 release](../../releases/tag/v0.6.1):
+
+- `monopoly3d-x86_64-linux-v0.6.1` — the game/client
+- `monopoly3d-server-x86_64-linux-v0.6.1` — dedicated server (listens on port 7777)
+
+After downloading, make them executable with `chmod +x <file>` and run. They work on any
+modern x86-64 CPU (Intel or AMD, including Ryzen). The client is ~53 MB because the four
+language board textures are embedded in the binary at compile time.
