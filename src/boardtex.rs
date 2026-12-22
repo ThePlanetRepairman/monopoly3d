@@ -6,7 +6,9 @@ use crate::scene;
 
 pub const CREAM: u32 = 0xEEECE2;
 pub const INK: u32 = 0x1A1A1A;
-pub const GREEN: u32 = 0x0E693A;
+/// Light green of the correct four-language board print (was the old dark
+/// green 0x0E693A, which users identified as the "wrong board").
+pub const GREEN: u32 = 0xD6FEDA;
 pub const RED: u32 = 0xC81E28;
 
 pub struct Buf { pub w: usize, pub h: usize, pub data: Vec<u32> }

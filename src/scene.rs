@@ -13,39 +13,43 @@ thread_local! {
     static CUR_LANG: RefCell<Language> = RefCell::new(Language::default());
 }
 
-fn load_raw(file: &str) -> Option<Texture> {
-    let bytes = std::fs::read(file).ok()?;
-    let w = 2048usize;
-    let h = 2048usize;
-    if bytes.len() != w * h * 3 {
-        return None;
-    }
-    let mut data = vec![0u32; w * h];
-    for i in 0..w * h {
+/// The four language boards are embedded at compile time. The running game
+/// therefore never reads `assets/` from disk: no working-directory
+/// dependence, no stale or missing file, and the light-green four-language
+/// prints are the ONLY boards this game can show. The old dark-green
+/// procedural fallback has been removed for good.
+static BOARD_US: &[u8] = include_bytes!("../assets/board_us.raw");
+static BOARD_NL: &[u8] = include_bytes!("../assets/board_nl.raw");
+static BOARD_UK: &[u8] = include_bytes!("../assets/board_uk.raw");
+static BOARD_DE: &[u8] = include_bytes!("../assets/board_de.raw");
+
+const BOARD_DIM: usize = 2048;
+
+fn tex_from(bytes: &'static [u8]) -> Texture {
+    assert_eq!(
+        bytes.len(),
+        BOARD_DIM * BOARD_DIM * 3,
+        "embedded board asset has the wrong size"
+    );
+    let mut data = vec![0u32; BOARD_DIM * BOARD_DIM];
+    for i in 0..BOARD_DIM * BOARD_DIM {
         let r = bytes[i * 3] as u32;
         let g = bytes[i * 3 + 1] as u32;
         let b = bytes[i * 3 + 2] as u32;
         data[i] = (r << 16) | (g << 8) | b;
     }
-    Some(Texture::new(w, h, data))
+    Texture::new(BOARD_DIM, BOARD_DIM, data)
 }
 
 pub fn board_texture_for(lang: Language) -> &'static Texture {
-    let key: &'static str = match lang {
-        Language::English => "board_us.raw",
-        Language::Dutch => "board_nl.raw",
-        Language::British => "board_uk.raw",
-        Language::German => "board_de.raw",
+    let (key, bytes): (&'static str, &'static [u8]) = match lang {
+        Language::English => ("board_us", BOARD_US),
+        Language::Dutch => ("board_nl", BOARD_NL),
+        Language::British => ("board_uk", BOARD_UK),
+        Language::German => ("board_de", BOARD_DE),
     };
     if !BOARD_TEX.with(|c| c.borrow().contains_key(key)) {
-        let tex = load_raw(&format!("assets/{}", key))
-            .or_else(|| load_raw("assets/board.raw"))
-            .unwrap_or_else(|| {
-                // Fallback: procedural Atlantic-City style print
-                let (w, h, data) = crate::boardtex::paint(186);
-                Texture::new(w, h, data)
-            });
-        BOARD_TEX.with(|c| c.borrow_mut().insert(key, tex));
+        BOARD_TEX.with(|c| c.borrow_mut().insert(key, tex_from(bytes)));
     }
     // The cache never removes entries, so leaking the borrow is sound here;
     // thread_local's own API cannot return a 'static ref to interior data.
@@ -362,5 +366,58 @@ fn draw_die(scene: &mut Scene, cx: f32, y0: f32, cz: f32, value: u32) {
     let ps = 0.055;
     for &(px, pz) in pip {
         scene.box_(cx + px - ps, y1, cz + pz - ps, cx + px + ps, y1 + 0.015, cz + pz + ps, (25, 25, 30), false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lang_name(lang: Language) -> &'static str {
+        match lang {
+            Language::English => "EN",
+            Language::Dutch => "NL",
+            Language::British => "UK",
+            Language::German => "DE",
+        }
+    }
+
+    /// Regression guard: every language board must be the correct light-
+    /// green print with the red Monopoly banner in the middle. The old dark
+    /// green board (RGB 14,105,58) may never come back - not as a file
+    /// fallback, not as a procedural painter.
+    #[test]
+    fn all_language_boards_are_the_light_green_print() {
+        for lang in [
+            Language::English,
+            Language::Dutch,
+            Language::British,
+            Language::German,
+        ] {
+            let t = board_texture_for(lang);
+            let px = |x: usize, y: usize| t.data[y * t.w + x];
+            // light-green field around the centre logo
+            for &(x, y) in &[(700, 1024), (1024, 700), (1400, 1400), (800, 800)] {
+                let c = px(x, y);
+                let (r, g, b) = ((c >> 16) & 255, (c >> 8) & 255, c & 255);
+                assert!(
+                    g > 240 && r > 180 && b > 180,
+                    "{}: centre field is not light green at ({},{}): {:06X}",
+                    lang_name(lang),
+                    x,
+                    y,
+                    c
+                );
+            }
+            // solid red Monopoly banner dead centre
+            let c = px(1024, 1024);
+            let (r, g, _) = ((c >> 16) & 255, (c >> 8) & 255, c & 255);
+            assert!(
+                r > 200 && g < 80,
+                "{}: red Monopoly banner missing at centre: {:06X}",
+                lang_name(lang),
+                c
+            );
+        }
     }
 }
