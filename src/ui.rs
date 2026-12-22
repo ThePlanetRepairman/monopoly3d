@@ -2,7 +2,7 @@
 // toolkit (menu_card / gloss_rect / gold brackets) started with the setup menu.
 
 use crate::font;
-use crate::game::{Game, Kind, Phase, Rules, PLAYER_COLORS};
+use crate::game::{FreeParkingRule, Game, Kind, Phase, Rules, PLAYER_COLORS};
 use crate::protocol::GameInfo;
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 { ((r as u32) << 16) | ((g as u32) << 8) | b as u32 }
@@ -317,7 +317,7 @@ pub mod ig {
 
     /// House-rules menu (modal card, centered).
     pub const RULES_ROWS: usize = 4;
-    pub fn rules_card(w: usize, h: usize) -> (i64, i64, i64, i64) { (w as i64 / 2 - 260, h as i64 / 2 - 202, 520, 404) }
+    pub fn rules_card(w: usize, h: usize) -> (i64, i64, i64, i64) { (w as i64 / 2 - 260, h as i64 / 2 - 234, 520, 468) }
     pub fn rules_row(i: usize, w: usize, h: usize) -> (i64, i64, i64, i64) {
         let (x, y, _, _) = rules_card(w, h);
         (x + 24, y + 64 + i as i64 * 64, 472, 52)
@@ -811,6 +811,11 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
     let ds = format!("DICE: {} + {} = {}{}", d[0], d[1], d[0] + d[1], if dbl { "  DOUBLE!" } else { "" });
     text_center_shadow(fb, w, h, px + pw / 2, py + 40, &ds, 1,
         if dbl { rgb(250, 210, 90) } else { rgb(190, 200, 220) });
+    // free-parking pot badge (house rule TaxPot): taxes/fines collect here
+    if g.rules.free_parking == FreeParkingRule::TaxPot {
+        let pot = format!("POT: ${}", g.pot);
+        text_shadow(fb, w, h, px + pw - 10 - pot.len() as i64 * 6, py + 18, &pot, 1, rgb(250, 210, 90));
+    }
 
     // ---- player cards with owned-property chips ----
     let mut y = py + 56;
@@ -966,10 +971,15 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
 
 /// One-line summary of the house rules, shown in the lobby.
 pub fn rules_summary(r: &Rules) -> String {
-    format!("RULES:  AUCTIONS {}  |  EXTRA $200 ON GO {}  |  HOUSING {}",
+    format!("RULES:  AUCTIONS {}  |  EXTRA $200 ON GO {}  |  HOUSING {}  |  FREE PARKING {}",
         if r.auctions { "ON" } else { "OFF" },
         if r.go_landing_bonus { "ON" } else { "OFF" },
-        if r.unlimited_housing { "UNLIMITED" } else { "BANK LIMIT" })
+        if r.unlimited_housing { "UNLIMITED" } else { "BANK LIMIT" },
+        match r.free_parking {
+            FreeParkingRule::Official => "NOTHING",
+            FreeParkingRule::TaxPot => "TAX POT",
+            FreeParkingRule::BankBonus => "BANK $200",
+        })
 }
 
 /// Modal house-rules menu: three toggles + DONE. Drawn over whatever
@@ -983,12 +993,14 @@ pub fn draw_rules_menu(fb: &mut [u32], w: usize, h: usize, rules: &Rules, ihit: 
         "EXTRA $200 WHEN LANDING EXACTLY ON GO",
         "UNLIMITED HOUSING (BANK HAS 32 HOUSES / 12 HOTELS)",
         "UNEVEN BUILDING ALLOWED (SKIP EVEN-BUILD RULE)",
+        "FREE PARKING LANDING (CLICK TO CYCLE)",
     ];
     let on = [rules.auctions, rules.go_landing_bonus, rules.unlimited_housing, rules.allow_uneven_build];
-    for i in 0..4 {
+    for i in 0..5 {
         let (rx, ry, rrw, rrh) = ig::rules_row(i, w, h);
         let hov = ihit == IHit::RulesRow(i);
-        let (mut top, mut bot) = if on[i] {
+        let act = if i == 4 { rules.free_parking != FreeParkingRule::Official } else { on[i] };
+        let (mut top, mut bot) = if act {
             (rgb(48, 110, 62), rgb(24, 66, 38))
         } else {
             (rgb(46, 58, 88), rgb(22, 28, 46))
@@ -996,12 +1008,27 @@ pub fn draw_rules_menu(fb: &mut [u32], w: usize, h: usize, rules: &Rules, ihit: 
         if hov {
             top = mix(top, rgb(255, 255, 255), 0.12);
         }
-        let brd = if on[i] { rgb(140, 230, 160) } else { rgb(70, 90, 130) };
+        let brd = if act { rgb(140, 230, 160) } else { rgb(70, 90, 130) };
         gloss_rect(fb, w, h, rx, ry, rrw, rrh, 10, top, bot, brd);
         text_shadow(fb, w, h, rx + 14, ry + 10, &labels[i], 1, rgb(235, 240, 250));
-        let chip = if on[i] { "ON " } else { "OFF" };
-        let ccol = if on[i] { rgb(150, 250, 170) } else { rgb(150, 160, 185) };
-        text_shadow(fb, w, h, rx + rrw - 66, ry + (rrh - 14) / 2, chip, 2, ccol);
+        let (chip, ccol) = if i == 4 {
+            let name = match rules.free_parking {
+                FreeParkingRule::Official => "OFFICIAL: NOTHING",
+                FreeParkingRule::TaxPot => "TAX POT",
+                FreeParkingRule::BankBonus => "BANK $200",
+            };
+            (name.to_string(), if act { rgb(150, 250, 170) } else { rgb(150, 160, 185) })
+        } else if on[i] {
+            ("ON ".to_string(), rgb(150, 250, 170))
+        } else {
+            ("OFF".to_string(), rgb(150, 160, 185))
+        };
+        if i == 4 {
+            let nx = rx + rrw - 10 - chip.len() as i64 * 6;
+            text_shadow(fb, w, h, nx, ry + (rrh - 14) / 2, &chip, 1, ccol);
+        } else {
+            text_shadow(fb, w, h, rx + rrw - 66, ry + (rrh - 14) / 2, &chip, 2, ccol);
+        }
     }
     let (dx, dy, dw, dh) = ig::rules_done(w, h);
     let hov = ihit == IHit::RulesDone;

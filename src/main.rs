@@ -8,7 +8,7 @@ mod render;
 mod scene;
 mod ui;
 
-use game::{BOARD, Auction, Game, Kind, Language, Phase, Rules};
+use game::{BOARD, Auction, FreeParkingRule, Game, Kind, Language, Phase, Rules};
 use minifb::{Key, KeyRepeat, MouseMode, Window, WindowOptions};
 use render::{Camera, Scene};
 use ui::IHit;
@@ -80,6 +80,15 @@ fn auc_act(app: &mut App, amount: Option<u32>) {
     }
 }
 
+/// Cycle the free-parking house rule: tax pot -> bank bonus -> official.
+fn cycle_fp(r: FreeParkingRule) -> FreeParkingRule {
+    match r {
+        FreeParkingRule::TaxPot => FreeParkingRule::BankBonus,
+        FreeParkingRule::BankBonus => FreeParkingRule::Official,
+        FreeParkingRule::Official => FreeParkingRule::TaxPot,
+    }
+}
+
 /// Flip one house-rule toggle. In a joined net lobby the room's rules are
 /// server-authoritative: ask the server, it broadcasts the new lobby to
 /// everybody. Otherwise the toggle edits the local start-menu rules.
@@ -91,6 +100,7 @@ fn toggle_rules(app: &mut App, row: usize) {
             1 => r.go_landing_bonus = !r.go_landing_bonus,
             2 => r.unlimited_housing = !r.unlimited_housing,
             3 => r.allow_uneven_build = !r.allow_uneven_build,
+            4 => r.free_parking = cycle_fp(r.free_parking),
             _ => {}
         }
         net_send(app, NetCmd::SetRules(r));
@@ -100,6 +110,7 @@ fn toggle_rules(app: &mut App, row: usize) {
             1 => app.rules.go_landing_bonus = !app.rules.go_landing_bonus,
             2 => app.rules.unlimited_housing = !app.rules.unlimited_housing,
             3 => app.rules.allow_uneven_build = !app.rules.allow_uneven_build,
+            4 => app.rules.free_parking = cycle_fp(app.rules.free_parking),
             _ => {}
         }
     }
@@ -1492,7 +1503,7 @@ fn screenshot_rules(path: &str) {
         ui::draw_setup(&mut fb, W, H, 3, &kinds, 0, g.language, ui::Hit::None, 0.35, true);
         let lobby = [Some("GUEST".to_string()), Some("ANNA".to_string()), None, None];
         let ready = [true, false, false, false];
-        let rules = Rules { auctions: true, go_landing_bonus: true, unlimited_housing: false, allow_uneven_build: false };
+        let rules = Rules { auctions: true, go_landing_bonus: true, unlimited_housing: false, allow_uneven_build: false, free_parking: FreeParkingRule::TaxPot };
         let view = ui::NetPanelView {
             room: "Friday Night", seat: 0, host_seat: 0, host: true, started: false,
             max_players: 3, net_active: false, status: "WAITING FOR PLAYERS", status_err: false,

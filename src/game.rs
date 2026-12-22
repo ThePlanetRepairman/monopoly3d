@@ -211,6 +211,10 @@ pub struct Game {
     pub last_roll_sum: u32,
     pub phase: Phase,
     pub doubles_count: u32,
+    /// Free-parking pot (house rule TaxPot): taxes, fines and fees collect
+    /// here instead of vanishing into the bank; landing on FREE PARKING
+    /// takes the whole pot.
+    pub pot: u32,
     pub log: Vec<String>,
     pub winner: Option<usize>,
     pub turn_no: u32,
@@ -304,6 +308,7 @@ impl Game {
             mortgaged: vec![false; 40],
             language: lang,
             rules: Rules::default(),
+            pot: 0,
             auction: None,
             rng: Rng(seed | 1),
         };
@@ -723,6 +728,10 @@ impl Game {
             self.players[p].cash -= amount;
             if let Some(o) = to {
                 self.players[o].cash += amount;
+            } else if self.rules.free_parking == FreeParkingRule::TaxPot {
+                // house rule: taxes/fines/fees never reach the bank, they
+                // collect in the free-parking pot instead
+                self.pot += amount;
             }
             self.log(format!("{} PAYS ${} {}{}", self.players[p].name, amount, why,
                 match to { Some(o) => format!(" TO {}", self.players[o].name), None => String::new() }));
@@ -956,7 +965,24 @@ impl Game {
                     self.log(format!("{} LANDS ON GO: EXTRA $200!", self.players[p].name));
                 }
             }
-            TileKind::Jail | TileKind::FreeParking => {}
+            TileKind::Jail => {}
+            TileKind::FreeParking => match self.rules.free_parking {
+                FreeParkingRule::Official => {}
+                FreeParkingRule::TaxPot => {
+                    if self.pot > 0 {
+                        let take = self.pot;
+                        self.pot = 0;
+                        self.players[p].cash += take;
+                        self.log(format!("{} COLLECTS THE FREE PARKING POT: ${}", self.players[p].name, take));
+                    } else {
+                        self.log(format!("{} LANDS ON FREE PARKING - THE POT IS EMPTY", self.players[p].name));
+                    }
+                }
+                FreeParkingRule::BankBonus => {
+                    self.players[p].cash += FREE_PARKING_BONUS;
+                    self.log(format!("{} COLLECTS ${} FROM THE BANK (FREE PARKING)", self.players[p].name, FREE_PARKING_BONUS));
+                }
+            },
             TileKind::Tax => {
                 if self.pay(p, None, t.price, t.name.to_lowercase().as_str()) { self.bankrupt_end(p); }
             }
@@ -1414,11 +1440,32 @@ pub struct Rules {
     /// building from its mates. Off by default: official even-build applies.
     #[serde(default)]
     pub allow_uneven_build: bool,
+    /// House rule: what landing on FREE PARKING means. Default: tax pot.
+    #[serde(default)]
+    pub free_parking: FreeParkingRule,
 }
+
+/// What landing on FREE PARKING means. A house-rule choice the users pick
+/// in the rules menu (local AND network games); it travels with the game
+/// state so all clients see the same rule and the server enforces it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum FreeParkingRule {
+    /// House rule (default): taxes, fines and fees collect in a pot in the
+    /// middle of the board; landing on FREE PARKING collects the pot.
+    #[default]
+    TaxPot,
+    /// Official rules: nothing happens on FREE PARKING.
+    Official,
+    /// House rule: landing on FREE PARKING pays a fixed amount from the bank.
+    BankBonus,
+}
+
+/// Fixed bank payout for FreeParkingRule::BankBonus.
+pub const FREE_PARKING_BONUS: u32 = 200;
 
 impl Default for Rules {
     fn default() -> Self {
-        Rules { auctions: true, go_landing_bonus: false, unlimited_housing: false, allow_uneven_build: false }
+        Rules { auctions: true, go_landing_bonus: false, unlimited_housing: false, allow_uneven_build: false, free_parking: FreeParkingRule::TaxPot }
     }
 }
 
