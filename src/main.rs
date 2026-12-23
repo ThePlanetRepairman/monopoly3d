@@ -497,40 +497,7 @@ fn main() {
         return;
     }
 
-    let mut app = App {
-        count: 2,
-        kinds: [Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai],
-        sel: 0,
-        lang: Language::default(),
-        game: None,
-        preview: Game::new([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 4, 97531),
-        cam_azim: 20.0,
-        cam_elev: 42.0,
-        cam_dist: 15.0,
-        cam_auto: true,
-        focus: 0.0,
-        last_move: None,
-        ai_timer: 1.0,
-        time: 0.0,
-        build_cycle: 0,
-
-        mort_menu: false,
-        build_menu: false,
-        mort_sel: 0,
-        rules: Rules::default(),
-        rules_menu: false,
-        opt_open: false,
-        trade: TradeState::fresh(),
-        net: NetState::fresh(),
-        local_saved: None,
-        resume_prompt_t: 0.0,
-        keyq: KeyChars::default(),
-        anim: None,
-        buy_wait: 0.0,
-        toss_note: String::new(),
-        toss_t: 0.0,
-        quit: false,
-    };
+    let mut app = App::fresh();
 
     let mut window = Window::new(
         "MONOPOLY 3D",

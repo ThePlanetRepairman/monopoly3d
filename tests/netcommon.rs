@@ -1,6 +1,7 @@
 //! Unit tests for the client-side network helpers.
 
 use std::time::{Duration, Instant};
+use monopoly3d_lib::netmap::NetBackend;
 use monopoly3d_lib::netcommon::{parse_server_addr, FirstCmd, NetClient, NetEvent};
 
 #[test]

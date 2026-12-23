@@ -10,6 +10,9 @@ pub mod game;
 // WebSocket via web-sys, so this module is desktop-only.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod netcommon;
+pub mod netmap;
+#[cfg(target_arch = "wasm32")]
+pub mod netws;
 pub mod png;
 pub mod protocol;
 pub mod render;

@@ -1,55 +1,59 @@
-//! MONOPOLY 3D browser client (stage 2 skeleton).
+//! MONOPOLY 3D browser client (stage 3).
 //!
-//! Renders the board with the exact same software renderer the desktop
-//! client uses, into a <canvas>, and connects to the game server's
-//! WebSocket on the same host:port. Full UI (menus, lobby, input) comes
-//! in stage 3 - this stage proves the whole pipe: wasm engine, canvas
-//! pixels, and the WebSocket to the authoritative server.
+//! The full desktop state machine (start menu, local + network play, lobby,
+//! trade/build/mortgage menus, house rules, shoutbox) runs in wasm through
+//! the shared lib::app::frame(). DOM events are translated into the
+//! platform-neutral Input the desktop shell feeds as well, so both clients
+//! behave identically; frame() output is blitted to a <canvas>.
 
 use std::cell::RefCell;
 
 use js_sys::Uint8ClampedArray;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
-use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData, MessageEvent, WebSocket};
+use web_sys::{
+    CanvasRenderingContext2d, ClipboardEvent, HtmlCanvasElement, ImageData, KeyboardEvent, MouseEvent,
+};
 
-use monopoly3d_lib::game::{Game, Kind};
-use monopoly3d_lib::{render, scene};
+use monopoly3d_lib::app::{frame, App, Input, Key, H, W};
+use monopoly3d_lib::render;
 
-const W: u32 = 1280;
-const H: u32 = 800;
+const FB_W: usize = W;
+const FB_H: usize = H;
 
-#[allow(dead_code)] // fields are read from stage 3 on
-struct App {
-    game: Game,
-    cam: render::Camera,
-    scene: render::Scene,
+struct Shell {
+    app: App,
+    sc: render::Scene,
     fb: Vec<u32>,
     zbuf: Vec<f32>,
     ctx: CanvasRenderingContext2d,
+    canvas: HtmlCanvasElement,
+    // input latches, drained into an Input each frame
+    chars: Vec<char>,
+    pressed: Vec<Key>,
+    held: Vec<Key>,
+    clicked: bool,
+    paste: Option<String>,
+    mouse: Option<(i64, i64)>,
+    last_ms: f64,
     status: String,
-    // Keep the WebSocket callbacks alive for the whole session.
-    f_open: JsValue,
-    f_msg: JsValue,
-    f_err: JsValue,
-    ws: Option<WebSocket>,
+    // keep the registered closures (and their captured state) alive
+    cbs: Vec<JsValue>,
 }
 
 thread_local! {
-    static APP: RefCell<Option<App>> = RefCell::new(None);
+    static SHELL: RefCell<Option<Shell>> = RefCell::new(None);
 }
 
-fn with_app(f: impl FnOnce(&mut App)) {
-    APP.with(|a| {
-        if let Some(app) = a.borrow_mut().as_mut() {
-            f(app);
+fn with_shell(f: impl FnOnce(&mut Shell)) {
+    SHELL.with(|s| {
+        if let Some(sh) = s.borrow_mut().as_mut() {
+            f(sh);
         }
     });
 }
 
-/// Update the status line shown under the canvas.
 fn set_status(s: &str) {
-    with_app(|app| app.status = s.to_string());
     if let Some(window) = web_sys::window() {
         if let Some(doc) = window.document() {
             if let Some(el) = doc.get_element_by_id("status") {
@@ -59,20 +63,173 @@ fn set_status(s: &str) {
     }
 }
 
-impl App {
-    fn draw(&mut self) {
-        render::render(
-            &mut self.fb,
-            &mut self.zbuf,
-            &self.cam,
-            &self.scene,
-            scene::board_textures(),
-            W as usize,
-            H as usize,
-        );
+fn js_function(v: &JsValue) -> Option<js_sys::Function> {
+    v.dyn_ref::<js_sys::Function>().cloned()
+}
+
+fn listen(target: &web_sys::EventTarget, kind: &str, cb: &JsValue) -> Result<(), JsValue> {
+    let f = js_function(cb).ok_or_else(|| JsValue::from_str("callback is not a function"))?;
+    target.add_event_listener_with_callback(kind, &f)
+}
+
+/// Any web-sys object -> EventTarget (the interface that owns listeners).
+fn as_target<T: JsCast + Clone>(o: &T) -> Result<web_sys::EventTarget, JsValue> {
+    o.clone().dyn_into::<web_sys::EventTarget>().map_err(Into::into)
+}
+
+/// DOM key name -> neutral Key. None for keys the game ignores.
+fn key_of(k: &str) -> Option<Key> {
+    Some(match k {
+        "ArrowLeft" => Key::Left,
+        "ArrowRight" => Key::Right,
+        "ArrowUp" => Key::Up,
+        "ArrowDown" => Key::Down,
+        "Enter" => Key::Enter,
+        "Escape" => Key::Escape,
+        "Backspace" => Key::Backspace,
+        "Tab" => Key::Tab,
+        " " => Key::Space,
+        "=" => Key::Equal,
+        "-" => Key::Minus,
+        "Control" => Key::Ctrl,
+        "1" => Key::Key1,
+        "2" => Key::Key2,
+        "3" => Key::Key3,
+        "4" => Key::Key4,
+        _ => {
+            let c = k.chars().next()?;
+            if !c.is_ascii_alphabetic() {
+                return None;
+            }
+            match k.to_ascii_uppercase().as_str() {
+                "A" => Key::A,
+                "B" => Key::B,
+                "C" => Key::C,
+                "E" => Key::E,
+                "H" => Key::H,
+                "J" => Key::J,
+                "M" => Key::M,
+                "N" => Key::N,
+                "P" => Key::P,
+                "T" => Key::T,
+                "U" => Key::U,
+                "V" => Key::V,
+                "X" => Key::X,
+                "Y" => Key::Y,
+                _ => return None,
+            }
+        }
+    })
+}
+
+fn on_keydown(ev: &KeyboardEvent) {
+    // browser shortcuts (Ctrl+R, Ctrl+V ...) stay the browser's business;
+    // paste arrives through the dedicated paste event instead
+    if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
+        return;
+    }
+    let k = ev.key();
+    let single = k.chars().count() == 1;
+    let neutral = key_of(&k);
+    if neutral.is_some() || single {
+        ev.prevent_default();
+    }
+    if single {
+        if let Some(c) = k.chars().next() {
+            with_shell(|s| s.chars.push(c));
+        }
+    }
+    if let Some(nk) = neutral {
+        with_shell(|s| {
+            s.pressed.push(nk);
+            if !s.held.contains(&nk) {
+                s.held.push(nk);
+            }
+        });
+    }
+}
+
+fn on_keyup(ev: &KeyboardEvent) {
+    if let Some(nk) = key_of(&ev.key()) {
+        with_shell(|s| s.held.retain(|k| *k != nk));
+    }
+}
+
+/// Client coords -> framebuffer pixels (the canvas is CSS-scaled).
+fn fb_pos(ev: &MouseEvent) -> Option<(i64, i64)> {
+    let canvas = {
+        let mut held = None;
+        with_shell(|s| held = Some(s.canvas.clone()));
+        match held {
+            Some(c) => c,
+            None => return None,
+        }
+    };
+    let el = canvas.dyn_into::<web_sys::Element>().ok()?;
+    let r = el.get_bounding_client_rect();
+    if r.width() <= 0.0 || r.height() <= 0.0 {
+        return None;
+    }
+    let x = ((ev.client_x() as f64 - r.left()) * (FB_W as f64 / r.width())) as i64;
+    let y = ((ev.client_y() as f64 - r.top()) * (FB_H as f64 / r.height())) as i64;
+    let inside = (0..FB_W as i64).contains(&x) && (0..FB_H as i64).contains(&y);
+    with_shell(|s| s.mouse = if inside { Some((x, y)) } else { None });
+    if inside { Some((x, y)) } else { None }
+}
+
+fn on_mousemove(ev: &MouseEvent) {
+    fb_pos(ev);
+}
+
+fn on_mousedown(ev: &MouseEvent) {
+    if ev.button() == 0 {
+        fb_pos(ev);
+        with_shell(|s| s.clicked = true);
+    }
+}
+
+fn on_mouseleave(_ev: &MouseEvent) {
+    with_shell(|s| s.mouse = None);
+}
+
+fn on_paste(ev: &ClipboardEvent) {
+    if let Some(cd) = ev.clipboard_data() {
+        if let Ok(t) = cd.get_data("text") {
+            if !t.is_empty() {
+                with_shell(|s| s.paste = Some(t));
+            }
+        }
+    }
+}
+
+/// One frame: drain latches into an Input, run the shared state machine,
+/// blit, refresh the status line.
+fn tick() {
+    with_shell(|s| {
+        let now = web_sys::window()
+            .and_then(|w| w.performance())
+            .map(|p| p.now())
+            .unwrap_or(0.0);
+        let dt = if s.last_ms <= 0.0 {
+            0.016
+        } else {
+            (((now - s.last_ms) / 1000.0).clamp(0.0, 0.1)) as f32
+        };
+        s.last_ms = now;
+
+        let mut inp = Input {
+            chars: std::mem::take(&mut s.chars),
+            pressed: std::mem::take(&mut s.pressed),
+            held: s.held.clone(),
+            clicked: std::mem::replace(&mut s.clicked, false),
+            paste: s.paste.take(),
+            mouse: s.mouse,
+        };
+        frame(&mut s.app, dt, &mut inp, &mut s.fb, &mut s.zbuf, &mut s.sc);
+
         // framebuffer is 0xRRGGBB; the canvas wants RGBA bytes
-        let mut rgba = vec![0u8; (W * H) as usize * 4];
-        for (i, p) in self.fb.iter().enumerate() {
+        let mut rgba = vec![0u8; FB_W * FB_H * 4];
+        for (i, p) in s.fb.iter().enumerate() {
             let j = i * 4;
             rgba[j] = (p >> 16) as u8;
             rgba[j + 1] = (p >> 8) as u8;
@@ -80,80 +237,105 @@ impl App {
             rgba[j + 3] = 255;
         }
         let arr = Uint8ClampedArray::from(rgba.as_slice());
-        if let Ok(img) = ImageData::new_with_js_u8_clamped_array(&arr, W) {
-            let _ = self.ctx.put_image_data(&img, 0.0, 0.0);
+        if let Ok(img) = ImageData::new_with_js_u8_clamped_array(&arr, FB_W as u32) {
+            let _ = s.ctx.put_image_data(&img, 0.0, 0.0);
         }
-    }
+
+        // status line: mirror the app's own network status text
+        let want = if s.app.net.status.is_empty() {
+            "playing - menus and board are drawn in the canvas above".to_string()
+        } else if s.app.net.status_err {
+            format!("! {}", s.app.net.status)
+        } else {
+            s.app.net.status.clone()
+        };
+        if want != s.status {
+            s.status = want.clone();
+            set_status(&want);
+        }
+    });
 }
 
-/// Boot the client into the given <canvas>: render the board once, then
-/// open the WebSocket to the server that served this page.
+/// Boot the client into the given <canvas>: full state machine + input.
 #[wasm_bindgen]
 pub fn start(canvas: HtmlCanvasElement) -> Result<(), JsValue> {
-    canvas.set_width(W);
-    canvas.set_height(H);
+    canvas.set_width(FB_W as u32);
+    canvas.set_height(FB_H as u32);
     let ctx = canvas
         .get_context("2d")?
         .ok_or_else(|| JsValue::from_str("canvas has no 2d context"))?
         .dyn_into::<CanvasRenderingContext2d>()?;
 
-    // A small local game just to have something to draw; the real state
-    // will arrive from server snapshots in stage 3.
-    let game = Game::new([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 2, 42);
     let mut sc = render::Scene::new();
-    scene::build_scene(&mut sc, &game);
-    let cam = render::Camera::orbit([0.0, 0.0, 0.0], 14.5, 42.0, 28.0);
-
-    let onopen = Closure::wrap(
-        Box::new(|| set_status("connected - listening for game events")) as Box<dyn FnMut()>,
-    );
-    let onmessage = Closure::wrap(Box::new(|ev: MessageEvent| {
-        let txt = ev.data().as_string().unwrap_or_else(|| "[binary frame]".to_string());
-        let tag = serde_json::from_str::<serde_json::Value>(&txt)
-            .ok()
-            .and_then(|v| v.get("t").and_then(|t| t.as_str().map(str::to_string)))
-            .unwrap_or_else(|| "?".to_string());
-        set_status(&format!("server -> {} ({} bytes)", tag, txt.len()));
-    }) as Box<dyn FnMut(MessageEvent)>);
-    let onerror = Closure::wrap(Box::new(move |_e: JsValue| {
-        set_status("websocket error - is the game server running?");
-    }) as Box<dyn FnMut(JsValue)>);
-
-    APP.with(|a| {
-        *a.borrow_mut() = Some(App {
-            game,
-            cam,
-            scene: sc,
-            fb: vec![0u32; (W * H) as usize],
-            zbuf: vec![0f32; (W * H) as usize],
+    SHELL.with(|slot| {
+        *slot.borrow_mut() = Some(Shell {
+            app: App::fresh(),
+            sc,
+            fb: vec![0u32; FB_W * FB_H],
+            zbuf: vec![f32::MAX; FB_W * FB_H],
             ctx,
+            canvas: canvas.clone(),
+            chars: Vec::new(),
+            pressed: Vec::new(),
+            held: Vec::new(),
+            clicked: false,
+            paste: None,
+            mouse: None,
+            last_ms: 0.0,
             status: String::new(),
-            f_open: onopen.into_js_value(),
-            f_msg: onmessage.into_js_value(),
-            f_err: onerror.into_js_value(),
-            ws: None,
+            cbs: Vec::new(),
         });
     });
 
-    set_status("booting client...");
-    with_app(|app| app.draw());
-
-    // Connect to the game server on the same host that served this page.
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
-    let host = window.location().host()?;
-    let url = format!("ws://{}/", host);
-    let ws = WebSocket::new(&url)?;
-    ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
-    APP.with(|a| {
-        let mut binding = a.borrow_mut();
-        let app = binding.as_mut().unwrap();
-        let f = |v: &JsValue| v.dyn_ref::<js_sys::Function>().cloned();
-        let (fo, fm, fe) = (f(&app.f_open), f(&app.f_msg), f(&app.f_err));
-        ws.set_onopen(fo.as_ref());
-        ws.set_onmessage(fm.as_ref());
-        ws.set_onerror(fe.as_ref());
-        app.ws = Some(ws);
+    let win_target = as_target(&window)?;
+
+    // keyboard / paste listeners on the window
+    let kd = Closure::wrap(Box::new(|ev: KeyboardEvent| on_keydown(&ev)) as Box<dyn FnMut(KeyboardEvent)>);
+    let kv = kd.into_js_value();
+    with_shell(|s| s.cbs.push(kv.clone()));
+    listen(&win_target, "keydown", &kv)?;
+    let ku = Closure::wrap(Box::new(|ev: KeyboardEvent| on_keyup(&ev)) as Box<dyn FnMut(KeyboardEvent)>);
+    let kuv = ku.into_js_value();
+    with_shell(|s| s.cbs.push(kuv.clone()));
+    listen(&win_target, "keyup", &kuv)?;
+    let pe = Closure::wrap(Box::new(|ev: ClipboardEvent| on_paste(&ev)) as Box<dyn FnMut(ClipboardEvent)>);
+    let pev = pe.into_js_value();
+    with_shell(|s| s.cbs.push(pev.clone()));
+    listen(&win_target, "paste", &pev)?;
+
+    // mouse lives on the canvas element
+    let canvas_el: HtmlCanvasElement = {
+        let mut held = None;
+        with_shell(|s| held = Some(s.canvas.clone()));
+        held.expect("shell initialised above")
+    };
+    let cv_target = as_target(&canvas_el)?;
+    let kinds: [(&str, u8); 3] = [("mousemove", 0), ("mousedown", 1), ("mouseleave", 2)];
+    for (kind, which) in kinds {
+        let cb = Closure::wrap(Box::new(move |ev: MouseEvent| match which {
+            0 => on_mousemove(&ev),
+            1 => on_mousedown(&ev),
+            _ => on_mouseleave(&ev),
+        }) as Box<dyn FnMut(MouseEvent)>);
+        let v = cb.into_js_value();
+        with_shell(|s| s.cbs.push(v.clone()));
+        listen(&cv_target, kind, &v)?;
+    }
+
+    // fixed ~60 fps driver
+    let tick_cb = Closure::wrap(Box::new(|| tick()) as Box<dyn FnMut()>);
+    let tv = tick_cb.into_js_value();
+    with_shell(|s| s.cbs.push(tv.clone()));
+    let f = js_function(&tv).ok_or_else(|| JsValue::from_str("tick is not a function"))?;
+    window.set_interval_with_callback_and_timeout_and_arguments(&f, 16, &js_sys::Array::new())?;
+
+    with_shell(|s| {
+        s.last_ms = web_sys::window()
+            .and_then(|w| w.performance())
+            .map(|p| p.now())
+            .unwrap_or(0.0);
     });
-    set_status("connecting...");
+    set_status("ready - the menu is live: click and type");
     Ok(())
 }

@@ -20,7 +20,7 @@ features = [
   "Window", "Document", "Element", "HtmlCanvasElement", "Location",
   "CanvasRenderingContext2d", "ImageData", "WebSocket", "BinaryType",
   "MessageEvent", "ErrorEvent", "CloseEvent", "console",
-  "Performance",
+  "Performance", "KeyboardEvent", "MouseEvent", "ClipboardEvent", "Clipboard", "DomRect", "DataTransfer",
 ]
 
 [profile.release]

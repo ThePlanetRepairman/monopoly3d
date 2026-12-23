@@ -400,11 +400,14 @@ name = "monopoly3d"
 version = "0.2.0"
 dependencies = [
  "futures-util",
+ "js-sys",
  "minifb",
  "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

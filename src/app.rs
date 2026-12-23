@@ -3,8 +3,8 @@
 //! (desktop window, browser canvas) feed input and render output;
 //! all game-agnostic logic lives here so both behave identically.
 
-use crate::game::{Auction, BOARD, FreeParkingRule, Game, Kind, Language, Phase, Rules};
-use crate::netcommon::{parse_server_addr, FirstCmd, NetClient, NetCmd, NetEvent};
+use crate::game::{BOARD, FreeParkingRule, Game, Kind, Language, Phase, Rules};
+use crate::netmap::{net_spawn, parse_server_addr, FirstCmd, NetBackend, NetCmd, NetEvent};
 use crate::protocol::GameInfo;
 use crate::render;
 use crate::render::{Camera, Scene};
@@ -510,7 +510,7 @@ pub struct NetState {
     /// House rules in force for the hosted/joined room (server-authoritative).
     pub rules: Rules,
     // connection
-    pub client: Option<NetClient>,
+    pub client: Option<Box<dyn NetBackend>>,
     pub connecting: bool,
     pub connected: bool,
     pub games: Vec<GameInfo>,
@@ -842,7 +842,7 @@ pub fn net_connect(app: &mut App) {
     n.connected = false;
     n.games.clear();
     n.disc_expected = false;
-    match NetClient::spawn(&host, port, FirstCmd::Browse) {
+    match net_spawn(&host, port, FirstCmd::Browse) {
         Ok(c) => {
             n.client = Some(c);
             n.connecting = true;
@@ -1329,6 +1329,48 @@ impl Input {
 }
 
 pub const LANG_ORDER: [Language; 4] = [Language::English, Language::Dutch, Language::British, Language::German];
+
+impl App {
+    /// Fresh state exactly as the desktop shell boots it: start menu,
+    /// 2-player default, orbiting preview board. Both shells build their
+    /// App through this so browser and desktop behave identically from
+    /// frame one.
+    pub fn fresh() -> App {
+        App {
+            count: 2,
+            kinds: [Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai],
+            sel: 0,
+            lang: Language::default(),
+            game: None,
+            preview: Game::new([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 4, 97531),
+            cam_azim: 20.0,
+            cam_elev: 42.0,
+            cam_dist: 15.0,
+            cam_auto: true,
+            focus: 0.0,
+            last_move: None,
+            ai_timer: 1.0,
+            time: 0.0,
+            build_cycle: 0,
+            mort_menu: false,
+            build_menu: false,
+            mort_sel: 0,
+            rules: Rules::default(),
+            rules_menu: false,
+            opt_open: false,
+            trade: TradeState::fresh(),
+            net: NetState::fresh(),
+            local_saved: None,
+            resume_prompt_t: 0.0,
+            keyq: KeyChars::default(),
+            anim: None,
+            buy_wait: 0.0,
+            toss_note: String::new(),
+            toss_t: 0.0,
+            quit: false,
+        }
+    }
+}
 
 /// Shoutbox typing: drains pending characters, backspace / enter.
 pub fn chat_type(app: &mut App, inp: &mut Input) {
