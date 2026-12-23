@@ -252,9 +252,9 @@ pub struct Game {
 
 /// OS-entropy seed for a fresh game (server-side; never client-controlled).
 fn seed_rng() -> Rng {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let mut h = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
-    h ^= std::process::id() as u64;
+    // crate::seed_now(): SystemTime panics on wasm32-unknown-unknown, which
+    // would trap the browser client the moment a local game starts
+    let h = crate::seed_now();
     Rng(if h == 0 { 0x9E3779B97F4A7C15 } else { h })
 }
 

@@ -972,14 +972,22 @@ pub fn net_event(app: &mut App, ev: NetEvent) {
             n.connecting = false;
             n.status_err = true;
             n.status = format!("CONNECTION FAILED: {}", m);
+            // a socket that never came up is dead: drop it so the NETWORK
+            // button reopens the settings menu (not an empty lobby panel)
+            // and the keepalive pings stop piling up in its send buffer
+            if !n.connected && n.room.is_empty() {
+                n.client = None;
+            }
             if let Some(g) = app.game.as_mut() { g.log(format!("NETWORK: {}", m)); }
         }
         NetEvent::Rooms(games) => {
             n.connected = true;
             n.connecting = false;
             n.games = games;
-            if n.screen == NetScreen::Menu && n.status_err {
-                n.status = format!("{} GAME(S) ON THIS SERVER - CLICK ONE TO JOIN", n.games.len());
+            // the first list after connecting doubles as the "you are in"
+            // confirmation; later refreshes keep whatever status is shown
+            if n.screen == NetScreen::Menu && (n.status_err || n.connecting || n.status.starts_with("CONNECTING")) {
+                n.status = format!("CONNECTED - {} GAME(S) ONLINE - CLICK HOST GAME OR PICK ONE", n.games.len());
                 n.status_err = false;
             }
         }
@@ -1668,13 +1676,23 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                                 net_send(app, NetCmd::JoinGame { game, name });
                             }
                         }
-                        ui::NetHit::Back => { app.net.screen = NetScreen::Off; app.net.focus = None; }
+                        ui::NetHit::Back => {
+                            app.net.screen = NetScreen::Off;
+                            app.net.focus = None;
+                            // leave the network screen: don't keep its status
+                            // line ("CONNECTING ...", errors) on the menu
+                            app.net.status.clear();
+                            app.net.status_err = false;
+                        }
                         ui::NetHit::None => app.net.focus = None,
                     }
                 }
                 if let Some(f) = app.net.focus {
                     // Ctrl+V: paste from the system clipboard (IP / URL / names)
-                    let ctrl = inp.held_key(Key::Ctrl);
+                    // Ctrl+V: held OR pressed-in-this-frame (the browser shell
+                    // injects both at once, and the keys may be released
+                    // between two frames, so held alone can miss the latch)
+                    let ctrl = inp.held_key(Key::Ctrl) || inp.pressed_key(Key::Ctrl);
                     if ctrl && inp.pressed_key(Key::V) {
                         let lim = net_field_limit(f);
                         let ok = net_field_ok(f);
@@ -1769,11 +1787,12 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         }
                         ui::Hit::Rules => { app.rules_menu = true; }
                         ui::Hit::Start => {
-                            let seed = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH).unwrap()
-                                .as_nanos() as u64;
+                            let seed = crate::seed_now();
                             app.game = Some(Game::new_lang(app.kinds, app.count, seed, app.lang));
                             app.game.as_mut().unwrap().rules = app.rules;
+                            // local game: any stale network status is noise now
+                            app.net.status.clear();
+                            app.net.status_err = false;
                             note_toss(app);
                             app.ai_timer = 1.0;
                             app.mort_menu = false; app.build_menu = false;
@@ -1820,11 +1839,12 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
             if app.rules_menu && inp.pressed_key(Key::Enter) {
                 app.rules_menu = false;
             } else if inp.pressed_key(Key::Enter) {
-                let seed = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH).unwrap()
-                    .as_nanos() as u64;
+                let seed = crate::seed_now();
                 app.game = Some(Game::new_lang(app.kinds, app.count, seed, app.lang));
                 app.game.as_mut().unwrap().rules = app.rules;
+                // local game: any stale network status is noise now
+                app.net.status.clear();
+                app.net.status_err = false;
                 note_toss(app);
                 app.ai_timer = 1.0;
                 app.mort_menu = false; app.build_menu = false;
@@ -2175,13 +2195,14 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         if app.net.net_active {
                             if let Some(g) = app.game.as_mut() { g.log("NETWORK GAME: THE HOST CAN RESTART VIA OPTIONS > NETWORK".to_string()); }
                         } else {
-                            let seed = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH).unwrap()
-                                .as_nanos() as u64;
+                            let seed = crate::seed_now();
                             if let Some(g) = app.game.as_ref() {
                                 app.game = Some(Game::new_lang(app.kinds, app.count, seed, g.language));
                                 app.game.as_mut().unwrap().rules = app.rules;
                             }
+                            // fresh game: any stale network status is noise now
+                            app.net.status.clear();
+                            app.net.status_err = false;
                             note_toss(app);
                             app.ai_timer = 1.0;
                             app.mort_menu = false; app.build_menu = false;

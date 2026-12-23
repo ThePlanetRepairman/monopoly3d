@@ -54,11 +54,13 @@ impl WsClient {
 
         let o = open.clone();
         let cb_open = Closure::wrap(Box::new(move || {
+            web_sys::console::log_1(&"BC ws:open".into());
             *o.borrow_mut() = true;
         }) as Box<dyn FnMut()>);
 
         let q = queue.clone();
         let cb_msg = Closure::wrap(Box::new(move |ev: MessageEvent| {
+            web_sys::console::log_1(&"BC ws:msg".into());
             let txt = match ev.data().dyn_into::<js_sys::JsString>() {
                 Ok(s) => s.as_string().unwrap_or_default(),
                 Err(_) => String::new(), // binary frames: server never sends any
@@ -76,6 +78,7 @@ impl WsClient {
         let q = queue.clone();
         let o = open.clone();
         let cb_err = Closure::wrap(Box::new(move |_e: ErrorEvent| {
+            web_sys::console::log_1(&"BC ws:err".into());
             if !*o.borrow() {
                 q.borrow_mut().push(NetEvent::ConnectFailed("could not connect".into()));
             }
@@ -84,6 +87,7 @@ impl WsClient {
         let q = queue.clone();
         let o = open.clone();
         let cb_close = Closure::wrap(Box::new(move |_e: CloseEvent| {
+            web_sys::console::log_1(&"BC ws:close".into());
             if *o.borrow() {
                 q.borrow_mut().push(NetEvent::Disconnected);
             } else {

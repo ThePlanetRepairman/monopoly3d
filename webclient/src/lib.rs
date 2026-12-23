@@ -6,7 +6,7 @@
 //! platform-neutral Input the desktop shell feeds as well, so both clients
 //! behave identically; frame() output is blitted to a <canvas>.
 
-use std::cell::RefCell;
+use std::cell::UnsafeCell;
 
 use js_sys::Uint8ClampedArray;
 use wasm_bindgen::closure::Closure;
@@ -26,6 +26,9 @@ struct Shell {
     sc: render::Scene,
     fb: Vec<u32>,
     zbuf: Vec<f32>,
+    // RGBA scratch buffer, reused every frame (allocating ~5 MB per tick
+    // at 60 fps is needless pressure on the wasm heap)
+    rgba: Vec<u8>,
     ctx: CanvasRenderingContext2d,
     canvas: HtmlCanvasElement,
     // input latches, drained into an Input each frame
@@ -42,12 +45,23 @@ struct Shell {
 }
 
 thread_local! {
-    static SHELL: RefCell<Option<Shell>> = RefCell::new(None);
+    static SHELL: UnsafeCell<Option<Shell>> = const { UnsafeCell::new(None) };
 }
 
+/// The shell is a single-threaded singleton: wasm gives exactly one thread,
+/// so an UnsafeCell replaces a RefCell here. The RefCell version could wedge
+/// for good: a panic or trap inside one frame left the borrow flag set (wasm
+/// traps skip Rust destructors), every later frame then failed to borrow and
+/// the client froze solid - dead clicks, stuck status line. With no borrow
+/// flag there is nothing to wedge: a mid-frame trap costs that one frame.
+///
+/// # Safety
+/// No two `&mut Shell` may exist at once. True by construction: the only
+/// callers are browser callbacks (event handlers, the tick interval), which
+/// run sequentially, and nothing inside `frame()` calls back into here.
 fn with_shell(f: impl FnOnce(&mut Shell)) {
     SHELL.with(|s| {
-        if let Some(sh) = s.borrow_mut().as_mut() {
+        if let Some(sh) = unsafe { &mut *s.get() }.as_mut() {
             f(sh);
         }
     });
@@ -123,8 +137,25 @@ fn key_of(k: &str) -> Option<Key> {
 }
 
 fn on_keydown(ev: &KeyboardEvent) {
-    // browser shortcuts (Ctrl+R, Ctrl+V ...) stay the browser's business;
-    // paste arrives through the dedicated paste event instead
+    // Ctrl+V / Cmd+V: the browser owns the shortcut, but the game's paste
+    // path is keyed on seeing Ctrl+V together with the paste event, so
+    // inject both keys here; the payload arrives via the paste listener.
+    if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("v") {
+        // NOTE: no prevent_default here - the browser must still run its
+        // default paste so the dedicated paste event fires with the text
+        with_shell(|s| {
+            s.pressed.push(Key::Ctrl);
+            s.pressed.push(Key::V);
+            if !s.held.contains(&Key::Ctrl) {
+                s.held.push(Key::Ctrl);
+            }
+            if !s.held.contains(&Key::V) {
+                s.held.push(Key::V);
+            }
+        });
+        return;
+    }
+    // other browser shortcuts (Ctrl+R, Ctrl+W ...) stay the browser's business
     if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
         return;
     }
@@ -150,6 +181,11 @@ fn on_keydown(ev: &KeyboardEvent) {
 }
 
 fn on_keyup(ev: &KeyboardEvent) {
+    // a synthetic Ctrl+V latch must survive until the frame consumes it,
+    // even if the keys are released between two frames
+    if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("v") {
+        return;
+    }
     if let Some(nk) = key_of(&ev.key()) {
         with_shell(|s| s.held.retain(|k| *k != nk));
     }
@@ -225,18 +261,20 @@ fn tick() {
             paste: s.paste.take(),
             mouse: s.mouse,
         };
+        // wasm has no std clock: hand the shell's wall-clock to the lib so
+        // game seeding never touches the panicking SystemTime path
+        monopoly3d_lib::feed_wall_ms(now);
         frame(&mut s.app, dt, &mut inp, &mut s.fb, &mut s.zbuf, &mut s.sc);
 
-        // framebuffer is 0xRRGGBB; the canvas wants RGBA bytes
-        let mut rgba = vec![0u8; FB_W * FB_H * 4];
+        // framebuffer is 0xRRGGBB; the canvas wants RGBA bytes (scratch reused)
         for (i, p) in s.fb.iter().enumerate() {
             let j = i * 4;
-            rgba[j] = (p >> 16) as u8;
-            rgba[j + 1] = (p >> 8) as u8;
-            rgba[j + 2] = *p as u8;
-            rgba[j + 3] = 255;
+            s.rgba[j] = (p >> 16) as u8;
+            s.rgba[j + 1] = (p >> 8) as u8;
+            s.rgba[j + 2] = *p as u8;
+            s.rgba[j + 3] = 255;
         }
-        let arr = Uint8ClampedArray::from(rgba.as_slice());
+        let arr = Uint8ClampedArray::from(s.rgba.as_slice());
         if let Ok(img) = ImageData::new_with_js_u8_clamped_array(&arr, FB_W as u32) {
             let _ = s.ctx.put_image_data(&img, 0.0, 0.0);
         }
@@ -259,6 +297,22 @@ fn tick() {
 /// Boot the client into the given <canvas>: full state machine + input.
 #[wasm_bindgen]
 pub fn start(canvas: HtmlCanvasElement) -> Result<(), JsValue> {
+    // route Rust panics to the browser console with file:line - on wasm the
+    // default handler only shows an anonymous "RuntimeError: unreachable"
+    std::panic::set_hook(Box::new(|info| {
+        let payload = info.payload();
+        let msg = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "<panic>".to_string());
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "?".to_string());
+        web_sys::console::error_1(&JsValue::from_str(&format!("PANIC @ {}: {}", loc, msg)));
+    }));
+
     canvas.set_width(FB_W as u32);
     canvas.set_height(FB_H as u32);
     let ctx = canvas
@@ -268,11 +322,14 @@ pub fn start(canvas: HtmlCanvasElement) -> Result<(), JsValue> {
 
     let mut sc = render::Scene::new();
     SHELL.with(|slot| {
-        *slot.borrow_mut() = Some(Shell {
+        // SAFETY: single-threaded wasm; nothing else references the shell yet
+        unsafe {
+        *slot.get() = Some(Shell {
             app: App::fresh(),
             sc,
             fb: vec![0u32; FB_W * FB_H],
             zbuf: vec![f32::MAX; FB_W * FB_H],
+            rgba: vec![0u8; FB_W * FB_H * 4],
             ctx,
             canvas: canvas.clone(),
             chars: Vec::new(),
@@ -285,6 +342,7 @@ pub fn start(canvas: HtmlCanvasElement) -> Result<(), JsValue> {
             status: String::new(),
             cbs: Vec::new(),
         });
+        }
     });
 
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;

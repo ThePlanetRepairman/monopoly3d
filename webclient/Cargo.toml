@@ -26,3 +26,6 @@ features = [
 [profile.release]
 opt-level = 2
 lto = true
+# keep function names in the name section: browser stack traces are then
+# readable instead of anonymous wasm-function[N] indices
+debug = 1
