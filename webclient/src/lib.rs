@@ -394,6 +394,21 @@ pub fn start(canvas: HtmlCanvasElement) -> Result<(), JsValue> {
             .map(|p| p.now())
             .unwrap_or(0.0);
     });
-    set_status("ready - the menu is live: click and type");
+    // In the browser the server that serves THIS page is (almost always)
+    // the server the player is looking for: prefill its host:port into the
+    // addr field so CONNECT works with zero typing. On file:// the host is
+    // empty and there is nothing sensible to prefill.
+    let loc = window.location();
+    let proto = loc.protocol().unwrap_or_default();
+    let host = loc.host().unwrap_or_default();
+    if (proto == "http:" || proto == "https:") && !host.is_empty() {
+        with_shell(|s| {
+            if s.app.net.addr.trim().is_empty() {
+                s.app.net.addr = host;
+            }
+        });
+    }
+    set_status(&format!("ready - client v{} - the menu is live: click and type",
+        env!("CARGO_PKG_VERSION")));
     Ok(())
 }

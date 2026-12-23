@@ -442,6 +442,8 @@ fn screenshot_toss(path: &str) {
 }
 
 fn main() {
+    // echo the build version so "am I running the right binary?" has an answer
+    println!("MONOPOLY 3D client v{}", env!("CARGO_PKG_VERSION"));
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--build-shot") {
         let path = args.get(pos + 1).cloned().unwrap_or_else(|| "build_menu.png".to_string());

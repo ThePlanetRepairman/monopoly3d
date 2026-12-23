@@ -1355,11 +1355,17 @@ async fn main() {
         .iter()
         .position(|a| a == "--bind")
         .and_then(|i| args.get(i + 1).cloned())
-        .unwrap_or_else(|| "0.0.0.0:7777".to_string());
+        // dual-stack default: one listener answers BOTH IPv4 and IPv6, so a
+        // browser that resolves "localhost" to ::1 first still gets through
+        .unwrap_or_else(|| "[::]:7777".to_string());
 
-    println!("MONOPOLY 3D server");
+    println!("MONOPOLY 3D server v{}", env!("CARGO_PKG_VERSION"));
     println!("  listening on {}", bind);
-    println!("  - browser clients: open http://{}/ - the page is served by this port itself", bind);
+    let (hostpart, portpart) = bind.rsplit_once(':').unwrap_or((bind.as_str(), "7777"));
+    let hostpart = hostpart.trim_start_matches('[').trim_end_matches(']');
+    let url_host = if hostpart == "::" || hostpart == "0.0.0.0" { "localhost" } else { hostpart };
+    println!("  - browser clients: open http://{}:{}/ - the page is served by this port itself",
+        url_host, portpart);
     println!("  - all game state is server-side; clients only send intentions");
     println!("  - every action validated (turn, phase, rules) - no cheating possible");
     println!("  - messages capped at 16 KiB (frame and message), 30 msg/s per connection");
@@ -1368,7 +1374,18 @@ async fn main() {
     println!("  - no filesystem, no shell, no saved data");
     println!("  firewall hint: open ONLY this port, e.g.  ufw allow 7777/tcp");
 
-    let listener = TcpListener::bind(&bind).await.expect("cannot bind - is the port free?");
+    let listener = match TcpListener::bind(&bind).await {
+        Ok(l) => l,
+        Err(e) => {
+            // the classic footgun: a second server instance while the first
+            // one still holds the port - say so instead of a bare OS error
+            eprintln!("MONOPOLY 3D server v{}: CANNOT BIND {} - {}",
+                env!("CARGO_PKG_VERSION"), bind, e);
+            eprintln!("  is another server already running? check with:  ss -lptn | grep {}",
+                bind.rsplit(':').next().unwrap_or("7777"));
+            std::process::exit(1);
+        }
+    };
     let rooms: Rooms = Arc::new(Mutex::new(HashMap::new()));
     let counts: ConnCounts = Arc::new(Mutex::new(HashMap::new()));
     let browses: Browses = Arc::new(Mutex::new(Vec::new()));

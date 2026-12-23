@@ -505,6 +505,9 @@ pub struct NetState {
     pub port: String,
     pub name: String,
     pub game: String,
+    /// "host:port" of the LAST connect attempt - shown when it fails so the
+    /// player can see exactly what was tried
+    pub tried: String,
     pub focus: Option<usize>,
     pub max_players: usize,
     /// House rules in force for the hosted/joined room (server-authoritative).
@@ -550,6 +553,7 @@ impl NetState {
         NetState {
             screen: NetScreen::Off,
             addr: String::new(),
+            tried: String::new(),
             port: "7777".into(),
             name: default_name(),
             game: String::new(),
@@ -838,6 +842,7 @@ pub fn net_connect(app: &mut App) {
             return;
         }
     };
+    n.tried = format!("{}:{}", host, port);
     n.client = None;
     n.connected = false;
     n.games.clear();
@@ -971,7 +976,11 @@ pub fn net_event(app: &mut App, ev: NetEvent) {
         NetEvent::ConnectFailed(m) => {
             n.connecting = false;
             n.status_err = true;
-            n.status = format!("CONNECTION FAILED: {}", m);
+            n.status = if n.tried.is_empty() {
+                format!("CONNECTION FAILED: {}", m)
+            } else {
+                format!("CONNECTION FAILED: {} - IS A SERVER RUNNING ON {}?", m, n.tried)
+            };
             // a socket that never came up is dead: drop it so the NETWORK
             // button reopens the settings menu (not an empty lobby panel)
             // and the keepalive pings stop piling up in its send buffer
@@ -2083,12 +2092,32 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         }
                         1 => app.cam_auto = !app.cam_auto,
                         2 => {
-                            // NETWORK: open the lobby panel when connected
+                            // NETWORK: open the lobby panel when connected,
+                            // otherwise open the network SETTINGS screen.
+                            // A running local game is parked into the save
+                            // slot first (resumable from the menu) - the old
+                            // "NOT CONNECTED" log line was invisible in the
+                            // browser client, i.e. "nothing happened".
                             app.opt_open = false;
                             if app.net.client.is_some() {
                                 app.net.screen = NetScreen::Panel;
-                            } else if let Some(g) = app.game.as_mut() {
-                                g.log("NOT CONNECTED TO A SERVER".to_string());
+                            } else {
+                                if let Some(loc) = app.game.take() {
+                                    app.local_saved = Some(loc);
+                                }
+                                app.anim = None;
+                                app.focus = 0.0;
+                                app.last_move = None;
+                                app.mort_menu = false;
+                                app.build_menu = false;
+                                trade_clear(app);
+                                app.net.screen = NetScreen::Menu;
+                                app.net.status = if app.local_saved.is_some() {
+                                    "LOCAL GAME PARKED - RESUME IT FROM THE MENU".to_string()
+                                } else {
+                                    String::new()
+                                };
+                                app.net.status_err = false;
                             }
                         }
                         3 => {
