@@ -7,12 +7,11 @@ export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.local/bin:$PATH"
 cargo build --release --target wasm32-unknown-unknown --manifest-path webclient/Cargo.toml
 wasm-bindgen --target web --out-dir src/www/gen \
     webclient/target/wasm32-unknown-unknown/release/monopoly3d_web.wasm
-# rename to the filenames the server embeds and the page imports
-mv src/www/gen/monopoly3d_web.js      src/www/gen/web.js
-mv src/www/gen/monopoly3d_web_bg.wasm src/www/gen/web_bg.wasm
+# NOTE: keep the generated names (monopoly3d_web.js / monopoly3d_web_bg.wasm):
+# the glue inside the js hardcodes the wasm filename it fetches.
 # shrink when wasm-opt (binaryen) is available; skip quietly when not
 if command -v wasm-opt > /dev/null 2>&1; then
-    wasm-opt -Oz -o src/www/gen/web_bg.wasm src/www/gen/web_bg.wasm
+    wasm-opt -Oz -o src/www/gen/monopoly3d_web_bg.wasm src/www/gen/monopoly3d_web_bg.wasm
 fi
 rm -f src/www/gen/monopoly3d_web.d.ts src/www/gen/monopoly3d_web_bg.wasm.d.ts
 ls -la src/www/gen/

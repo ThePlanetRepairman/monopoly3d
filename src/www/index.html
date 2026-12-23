@@ -35,7 +35,7 @@
 <script type="module">
   const status = document.getElementById('status');
   try {
-    const mod = await import('./gen/web.js');
+    const mod = await import('./gen/monopoly3d_web.js');
     await mod.default();
     mod.start(document.getElementById('c'));
   } catch (e) {

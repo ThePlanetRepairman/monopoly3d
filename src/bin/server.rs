@@ -166,8 +166,8 @@ async fn serve_http(mut stream: TcpStream, first_head: Vec<u8>) {
         let Some((path, keep_alive)) = parse_request(&head) else { break };
         let (status, ctype, body): (&str, &str, &[u8]) = match path.as_str() {
             "/" | "/index.html" => ("200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes()),
-            "/gen/web.js" => ("200 OK", "text/javascript; charset=utf-8", include_bytes!("../www/gen/web.js")),
-            "/gen/web_bg.wasm" => ("200 OK", "application/wasm", include_bytes!("../www/gen/web_bg.wasm")),
+            "/gen/monopoly3d_web.js" => ("200 OK", "text/javascript; charset=utf-8", include_bytes!("../www/gen/monopoly3d_web.js")),
+            "/gen/monopoly3d_web_bg.wasm" => ("200 OK", "application/wasm", include_bytes!("../www/gen/monopoly3d_web_bg.wasm")),
             "/favicon.ico" => ("204 No Content", "image/x-icon", b""),
             _ => ("404 Not Found", "text/plain; charset=utf-8", b"404 - the browser client lives at /\n"),
         };
@@ -375,7 +375,11 @@ fn spawn_pump(mut sink: Sink, mut rx: mpsc::UnboundedReceiver<S2C>) {
 }
 
 async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browses: Browses, addr: SocketAddr) {
-    // per-address connection cap: refuses flood attempts before any parsing
+    // per-address connection cap: refuses flood attempts before any parsing.
+    // The wrapper releases the slot no matter how the session ends, so no
+    // exit path can leak one (an earlier version leaked on every early
+    // return - a browser loading the client page locked itself out after a
+    // couple of loads).
     {
         let mut c = counts.lock().await;
         let n = c.entry(addr.ip()).or_insert(0);
@@ -385,7 +389,14 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browse
         }
         *n += 1;
     }
+    conn_session(stream, rooms, browses, addr).await;
+    let mut c = counts.lock().await;
+    if let Some(n) = c.get_mut(&addr.ip()) {
+        *n = n.saturating_sub(1);
+    }
+}
 
+async fn conn_session(stream: TcpStream, rooms: Rooms, browses: Browses, addr: SocketAddr) {
     // One port, two protocols: peek at the request head first. A WebSocket
     // upgrade gets the game server; a plain HTTP GET gets the embedded
     // browser-client page. HTTP connections never join the shoutbox.
@@ -597,10 +608,6 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browse
     }
     drop(rooms);
     browses.lock().await.retain(|(i, _)| *i != my_id);
-    let mut c = counts.lock().await;
-    if let Some(n) = c.get_mut(&addr.ip()) {
-        *n = n.saturating_sub(1);
-    }
 }
 
 /// Create the game and push the first state + lobby to every seat.
