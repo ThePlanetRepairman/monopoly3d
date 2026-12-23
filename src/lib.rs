@@ -2,6 +2,7 @@
 //! Used by the desktop client (monopoly3d), the server
 //! (monopoly3d-server) and the browser client (webclient/, wasm32).
 
+pub mod app;
 pub mod boardtex;
 pub mod font;
 pub mod game;
