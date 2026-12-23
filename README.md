@@ -65,10 +65,10 @@ game-over, and shuts everything down.
 
 ## Pre-compiled binaries (x86-64 Linux)
 
-Ready-made client and server for v0.6.1 are attached to the [v0.6.1 release](../../releases/tag/v0.6.1):
+Ready-made client and server for v0.6.3 are attached to the [v0.6.3 release](../../releases/tag/v0.6.3):
 
-- `monopoly3d-x86_64-linux-v0.6.1` — the game/client
-- `monopoly3d-server-x86_64-linux-v0.6.1` — dedicated server (listens on port 7777)
+- `monopoly3d-x86_64-linux-v0.6.3` — the game/client
+- `monopoly3d-server-x86_64-linux-v0.6.3` — dedicated server (listens on port 7777)
 
 After downloading, make them executable with `chmod +x <file>` and run. They work on any
 modern x86-64 CPU (Intel or AMD, including Ryzen). The client is ~53 MB because the four
