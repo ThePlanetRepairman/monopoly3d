@@ -19,8 +19,13 @@ thread_local! {
 /// prints are the ONLY boards this game can show. The old dark-green
 /// procedural fallback has been removed for good.
 static BOARD_US: &[u8] = include_bytes!("../assets/board_us.raw");
+// The browser build embeds only the English board to keep first-load weight
+// down; the other languages will arrive as fetched, compressed assets.
+#[cfg(not(target_arch = "wasm32"))]
 static BOARD_NL: &[u8] = include_bytes!("../assets/board_nl.raw");
+#[cfg(not(target_arch = "wasm32"))]
 static BOARD_UK: &[u8] = include_bytes!("../assets/board_uk.raw");
+#[cfg(not(target_arch = "wasm32"))]
 static BOARD_DE: &[u8] = include_bytes!("../assets/board_de.raw");
 
 const BOARD_DIM: usize = 2048;
@@ -42,6 +47,11 @@ fn tex_from(bytes: &'static [u8]) -> Texture {
 }
 
 pub fn board_texture_for(lang: Language) -> &'static Texture {
+    #[cfg(target_arch = "wasm32")]
+    let _ = lang; // browser skeleton shows the English board only
+    #[cfg(target_arch = "wasm32")]
+    let (key, bytes): (&'static str, &'static [u8]) = ("board_us", BOARD_US);
+    #[cfg(not(target_arch = "wasm32"))]
     let (key, bytes): (&'static str, &'static [u8]) = match lang {
         Language::English => ("board_us", BOARD_US),
         Language::Dutch => ("board_nl", BOARD_NL),

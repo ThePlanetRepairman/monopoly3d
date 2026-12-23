@@ -1,0 +1,28 @@
+[package]
+name = "monopoly3d-web"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# the package is named monopoly3d; it exposes the lib crate monopoly3d_lib
+monopoly3d = { path = ".." }
+wasm-bindgen = "=0.2.100"
+js-sys = "0.3"
+serde_json = "1"
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+  "Window", "Document", "Element", "HtmlCanvasElement", "Location",
+  "CanvasRenderingContext2d", "ImageData", "WebSocket", "BinaryType",
+  "MessageEvent", "ErrorEvent", "CloseEvent", "console",
+  "Performance",
+]
+
+[profile.release]
+opt-level = 2
+lto = true

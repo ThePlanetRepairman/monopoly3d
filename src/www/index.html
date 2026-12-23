@@ -3,37 +3,44 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MONOPOLY 3D server</title>
+<title>MONOPOLY 3D</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #0d1030; }
+  html, body { margin: 0; min-height: 100%; background: #0d1030; }
   body {
-    display: flex; align-items: center; justify-content: center;
-    font-family: "Courier New", monospace; color: #f0c040;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    font-family: "Courier New", monospace; color: #f0c040; padding: 12px;
   }
   .panel {
     border: 3px double #f0c040; border-radius: 8px;
-    padding: 28px 40px; max-width: 620px; text-align: center;
+    padding: 18px; max-width: 1320px; width: 100%;
     background: #141a4a; box-shadow: 0 0 40px #000 inset, 0 0 24px rgba(240,192,64,.25);
+    text-align: center;
   }
-  h1 { letter-spacing: 4px; margin: 0 0 6px; font-size: 28px; text-shadow: 0 0 8px rgba(240,192,64,.6); }
-  .sub { color: #8090d0; font-size: 13px; margin-bottom: 18px; }
-  .box { border: 1px solid #405090; border-radius: 6px; padding: 14px 18px; font-size: 14px; line-height: 1.7; text-align: left; }
-  .ok { color: #60d060; }
-  .soon { color: #e07050; }
-  .foot { margin-top: 16px; color: #5060a0; font-size: 11px; }
+  h1 { letter-spacing: 4px; margin: 0 0 10px; font-size: 24px; text-shadow: 0 0 8px rgba(240,192,64,.6); }
+  canvas {
+    width: 100%; height: auto; display: block;
+    border: 1px solid #405090; border-radius: 4px; background: #000;
+  }
+  #status { margin-top: 10px; color: #8090d0; font-size: 13px; min-height: 18px; }
+  .foot { margin-top: 8px; color: #5060a0; font-size: 11px; }
 </style>
 </head>
 <body>
   <div class="panel">
     <h1>MONOPOLY 3D</h1>
-    <div class="sub">authoritative game server &mdash; port 7777</div>
-    <div class="box">
-      <div><span class="ok">&#9679; WebSocket game server: ONLINE</span></div>
-      <div>Native clients connect here as usual.</div>
-      <div style="margin-top:10px"><span class="soon">&#9679; Browser client: IN CONSTRUCTION</span></div>
-      <div>The WASM client is on its way &mdash; this very page will become the game.</div>
-    </div>
-    <div class="foot">one port, two protocols &mdash; this page is served by the game server itself</div>
+    <canvas id="c"></canvas>
+    <div id="status">loading client...</div>
+    <div class="foot">browser client &mdash; stage 2 (board render + server connection)</div>
   </div>
+<script type="module">
+  const status = document.getElementById('status');
+  try {
+    const mod = await import('./gen/web.js');
+    await mod.default();
+    mod.start(document.getElementById('c'));
+  } catch (e) {
+    status.textContent = 'browser client not available: ' + e;
+  }
+</script>
 </body>
 </html>

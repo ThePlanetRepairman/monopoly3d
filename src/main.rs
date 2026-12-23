@@ -1,12 +1,6 @@
-mod boardtex;
-mod font;
-mod game;
-mod netcommon;
-mod png;
-mod protocol;
-mod render;
-mod scene;
-mod ui;
+// The engine, renderer and UI live in the shared library so the browser
+// client (webclient/) can reuse the exact same code compiled to wasm32.
+use monopoly3d_lib::{boardtex, game, netcommon, png, protocol, render, scene, ui};
 
 use game::{BOARD, Auction, FreeParkingRule, Game, Kind, Language, Phase, Rules};
 use minifb::{Key, KeyRepeat, MouseMode, Window, WindowOptions};

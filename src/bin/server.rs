@@ -166,6 +166,8 @@ async fn serve_http(mut stream: TcpStream, first_head: Vec<u8>) {
         let Some((path, keep_alive)) = parse_request(&head) else { break };
         let (status, ctype, body): (&str, &str, &[u8]) = match path.as_str() {
             "/" | "/index.html" => ("200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes()),
+            "/gen/web.js" => ("200 OK", "text/javascript; charset=utf-8", include_bytes!("../www/gen/web.js")),
+            "/gen/web_bg.wasm" => ("200 OK", "application/wasm", include_bytes!("../www/gen/web_bg.wasm")),
             "/favicon.ico" => ("204 No Content", "image/x-icon", b""),
             _ => ("404 Not Found", "text/plain; charset=utf-8", b"404 - the browser client lives at /\n"),
         };

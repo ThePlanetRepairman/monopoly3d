@@ -402,7 +402,6 @@ version = "0.2.0"
 dependencies = [
  "futures-util",
  "minifb",
- "rand",
  "serde",
  "serde_json",
  "tokio",

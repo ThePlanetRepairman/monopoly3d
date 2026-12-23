@@ -2,3 +2,6 @@
 *.raw
 /backup/
 /shots/
+src/www/gen/
+webclient/target/
+/rules_*.png
