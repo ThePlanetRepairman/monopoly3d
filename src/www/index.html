@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MONOPOLY 3D server</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0d1030; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    font-family: "Courier New", monospace; color: #f0c040;
+  }
+  .panel {
+    border: 3px double #f0c040; border-radius: 8px;
+    padding: 28px 40px; max-width: 620px; text-align: center;
+    background: #141a4a; box-shadow: 0 0 40px #000 inset, 0 0 24px rgba(240,192,64,.25);
+  }
+  h1 { letter-spacing: 4px; margin: 0 0 6px; font-size: 28px; text-shadow: 0 0 8px rgba(240,192,64,.6); }
+  .sub { color: #8090d0; font-size: 13px; margin-bottom: 18px; }
+  .box { border: 1px solid #405090; border-radius: 6px; padding: 14px 18px; font-size: 14px; line-height: 1.7; text-align: left; }
+  .ok { color: #60d060; }
+  .soon { color: #e07050; }
+  .foot { margin-top: 16px; color: #5060a0; font-size: 11px; }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <h1>MONOPOLY 3D</h1>
+    <div class="sub">authoritative game server &mdash; port 7777</div>
+    <div class="box">
+      <div><span class="ok">&#9679; WebSocket game server: ONLINE</span></div>
+      <div>Native clients connect here as usual.</div>
+      <div style="margin-top:10px"><span class="soon">&#9679; Browser client: IN CONSTRUCTION</span></div>
+      <div>The WASM client is on its way &mdash; this very page will become the game.</div>
+    </div>
+    <div class="foot">one port, two protocols &mdash; this page is served by the game server itself</div>
+  </div>
+</body>
+</html>

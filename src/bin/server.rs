@@ -20,6 +20,9 @@
 //! Deployment notes:
 //! *  Binds 0.0.0.0:7777 by default (--bind to change). For internet play,
 //!    open only that port in your firewall; everything else stays closed.
+//! *  One port, two protocols: a WebSocket upgrade gets the game server;
+//!    a plain HTTP GET gets the embedded browser-client page (compiled in -
+//!    the server still never touches the filesystem).
 //! *  The server never touches the filesystem, never spawns processes and
 //!    keeps no data after shutdown - nothing to steal, nothing to deface.
 //! *  Traffic is plain WebSocket. For public internet play put it behind a
@@ -27,12 +30,16 @@
 //!    it is fine as-is.
 
 use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
@@ -42,8 +49,146 @@ use tokio_tungstenite::{accept_async_with_config, WebSocketStream};
 use monopoly3d_lib::game::{Game, Kind, Phase, Rules, BOARD, AUCTION_STEP};
 use monopoly3d_lib::protocol::{sanitize_game, sanitize_name, C2S, GameInfo, S2C};
 
-type Ws = WebSocketStream<TcpStream>;
+type Ws = WebSocketStream<PeekedStream>;
 type Sink = futures_util::stream::SplitSink<Ws, WsMsg>;
+
+/// Largest HTTP request head we read before deciding (anti-slowloris).
+const MAX_HTTP_HEAD: usize = 8 * 1024;
+/// The browser-client page, compiled into the binary at build time.
+static INDEX_HTML: &str = include_str!("../www/index.html");
+
+/// A TcpStream with a prefix of already-read bytes. The connection handler
+/// peeks at the request head first; if it turns out to be a WebSocket
+/// upgrade, the wrapper lets tungstenite read the *complete* handshake from
+/// the very first byte, prefix included.
+struct PeekedStream {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: TcpStream,
+}
+
+impl AsyncRead for PeekedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let avail = &self.prefix[self.pos..];
+            let n = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..n]);
+            self.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PeekedStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Read one HTTP request head: everything up to and including the blank
+/// line that ends the headers. None means a clean EOF before any head.
+/// Bounded by MAX_HTTP_HEAD and a 10s timeout so a stalled or hostile
+/// client can neither grow our memory nor hold a task forever.
+async fn read_request_head(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "request head timeout")),
+        };
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Ok(Some(buf));
+        }
+        if buf.len() >= MAX_HTTP_HEAD {
+            return Ok(Some(buf)); // oversized head: the handler will reject it
+        }
+    }
+}
+
+/// True when the head is a WebSocket upgrade request (GET + Upgrade header).
+fn is_ws_upgrade(head: &[u8]) -> bool {
+    let txt = String::from_utf8_lossy(head);
+    let mut lines = txt.lines();
+    match lines.next() {
+        Some(first) if first.starts_with("GET ") => {}
+        _ => return false,
+    }
+    lines.any(|l| {
+        let l = l.to_ascii_lowercase();
+        l.starts_with("upgrade:") && l.contains("websocket")
+    })
+}
+
+/// Parse just enough of a request head: the path, and whether to keep the
+/// connection alive (HTTP/1.1 defaults to keep-alive). Malformed input
+/// yields None, which closes the connection.
+fn parse_request(head: &[u8]) -> Option<(String, bool)> {
+    let txt = String::from_utf8_lossy(head);
+    let mut lines = txt.lines();
+    let first = lines.next()?.trim();
+    let mut it = first.split(' ');
+    if it.next()? != "GET" {
+        return None;
+    }
+    let path = it.next()?.to_ascii_lowercase();
+    let mut keep_alive = first.ends_with("HTTP/1.1");
+    for l in lines {
+        let l = l.to_ascii_lowercase();
+        if l.starts_with("connection:") {
+            keep_alive = l.contains("keep-alive");
+        }
+    }
+    Some((path, keep_alive))
+}
+
+/// Serve the embedded browser-client page over plain HTTP on the game port.
+/// Only the page and a 404 exist; assets arrive with the real WASM client.
+async fn serve_http(mut stream: TcpStream, first_head: Vec<u8>) {
+    let mut head = first_head;
+    loop {
+        let Some((path, keep_alive)) = parse_request(&head) else { break };
+        let (status, ctype, body): (&str, &str, &[u8]) = match path.as_str() {
+            "/" | "/index.html" => ("200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes()),
+            "/favicon.ico" => ("204 No Content", "image/x-icon", b""),
+            _ => ("404 Not Found", "text/plain; charset=utf-8", b"404 - the browser client lives at /\n"),
+        };
+        let conn = if keep_alive { "keep-alive" } else { "close" };
+        let mut resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(body);
+        if stream.write_all(&resp).await.is_err() {
+            break;
+        }
+        if !keep_alive {
+            break;
+        }
+        match read_request_head(&mut stream).await {
+            Ok(Some(h)) => head = h,
+            _ => break,
+        }
+    }
+    let _ = stream.shutdown().await;
+}
 
 const MAX_MSG: usize = 16 * 1024;
 const RATE_LIMIT: u32 = 30;
@@ -239,6 +384,25 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browse
         *n += 1;
     }
 
+    // One port, two protocols: peek at the request head first. A WebSocket
+    // upgrade gets the game server; a plain HTTP GET gets the embedded
+    // browser-client page. HTTP connections never join the shoutbox.
+    let mut stream = stream;
+    let head = match read_request_head(&mut stream).await {
+        Ok(Some(h)) => h,
+        Ok(None) => return,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::TimedOut {
+                eprintln!("[{}] request head error: {}", addr, e);
+            }
+            return;
+        }
+    };
+    if !is_ws_upgrade(&head) {
+        serve_http(stream, head).await;
+        return;
+    }
+
     // Strict limits: bounded write buffer; inbound frame AND message size
     // are capped by the config below and re-checked explicitly (MAX_MSG).
     let mut cfg = WebSocketConfig::default();
@@ -247,7 +411,8 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browse
     cfg.max_frame_size = Some(MAX_MSG);
     cfg.max_message_size = Some(MAX_MSG);
 
-    let ws: Ws = match accept_async_with_config(stream, Some(cfg)).await {
+    let peeked = PeekedStream { prefix: head, pos: 0, inner: stream };
+    let ws: Ws = match accept_async_with_config(peeked, Some(cfg)).await {
         Ok(w) => w,
         Err(e) => {
             eprintln!("[{}] handshake failed: {}", addr, e);
@@ -1185,6 +1350,7 @@ async fn main() {
 
     println!("MONOPOLY 3D server");
     println!("  listening on {}", bind);
+    println!("  - browser clients: open http://{}/ - the page is served by this port itself", bind);
     println!("  - all game state is server-side; clients only send intentions");
     println!("  - every action validated (turn, phase, rules) - no cheating possible");
     println!("  - messages capped at 16 KiB (frame and message), 30 msg/s per connection");
