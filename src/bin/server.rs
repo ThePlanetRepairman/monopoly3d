@@ -353,6 +353,9 @@ fn live_humans(room: &Room) -> usize {
 struct Conn {
     room: Option<String>,
     seat: Option<usize>,
+    /// Timestamp of the last shoutbox message: anti-flood cooldown so one
+    /// connection cannot spray the server-wide channel at the rate limit.
+    last_chat: Option<std::time::Instant>,
     /// Id in the browse-chat audience; dropped once the connection is seated
     /// so room players never receive server-wide browse chat.
     bid: u64,
@@ -439,7 +442,7 @@ async fn conn_session(stream: TcpStream, rooms: Rooms, browses: Browses, addr: S
     // not) until this connection leaves
     let my_id = CONN_ID.fetch_add(1, Ordering::Relaxed);
     browses.lock().await.push((my_id, tx.clone()));
-    let mut conn = Conn { room: None, seat: None, bid: my_id, tx: tx.clone() };
+    let mut conn = Conn { room: None, seat: None, bid: my_id, tx: tx.clone(), last_chat: None };
     let mut rate = 0u32;
     let mut window = tokio::time::Instant::now();
 
@@ -1285,6 +1288,17 @@ async fn handle_message(
                     _ => { send(S2C::Err { m: "no name, no chat".into() }); return; }
                 }
             };
+            // anti-flood: one shoutbox message every 400 ms per connection;
+            // the global rate limiter caps messages, this caps chat floods.
+            // Checked AFTER name validation so a refused message never starts
+            // the cooldown.
+            if let Some(t) = conn.last_chat {
+                if t.elapsed() < std::time::Duration::from_millis(400) {
+                    send(S2C::Err { m: "slow down - chat cooldown".into() });
+                    return;
+                }
+            }
+            conn.last_chat = Some(std::time::Instant::now());
             let msg = S2C::Chat { name: who, msg: m };
             let browses = browses.lock().await;
             for (_, btx) in browses.iter() {
