@@ -5,3 +5,9 @@
 src/www/gen/
 webclient/target/
 /rules_*.png
+dist/
+# server runtime artifacts (config with optional edit key, directory cache)
+monopoly3d-server.conf
+monopoly3d-dir-cache.txt
+# machine-specific build remaps (contain home/disk paths - never commit)
+build_release.local.sh

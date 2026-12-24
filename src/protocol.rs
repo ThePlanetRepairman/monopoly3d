@@ -79,6 +79,18 @@ pub enum C2S {
     TradeCancel,
     /// Ask the server for the list of games it currently hosts.
     List,
+    /// Ask the server for the PUBLIC SERVERS directory: the list of other
+    /// Monopoly servers on the internet that answered a liveness ping. The
+    /// server answers from its directory view (fetched + ping-cleaned by a
+    /// background task); browsers get it relayed because they cannot reach
+    /// the directory API directly (CORS).
+    Directory,
+    /// Loopback-only admin: ask for this server's directory/host status.
+    /// Rejected for remote addresses.
+    ServerInfo,
+    /// Loopback-only admin: turn public-directory advertising on/off. The
+    /// server persists the choice. Rejected for remote addresses.
+    SetAdvertise { on: bool },
     /// Shoutbox message. Seated players chat under their seat name (the
     /// client-supplied `name` is ignored for them - no spoofing). Browsers
     /// must supply a name; no name, no chat.
@@ -101,6 +113,15 @@ pub struct GameInfo {
     pub rules: Rules,
 }
 
+/// One live public server as shown in the client's PUBLIC SERVERS list.
+/// The directory is untrusted input: entries are only ever *displayed* and
+/// pinged, never auto-connected to without an explicit click.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct DirServer {
+    /// "host:port" of a server that answered our liveness ping.
+    pub addr: String,
+}
+
 /// Server -> Client.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(tag = "t", rename_all = "lowercase")]
@@ -109,6 +130,12 @@ pub enum S2C {
     Lobby { seats: Vec<Option<String>>, ready: Vec<bool>, started: bool, host: usize, max_players: usize, rules: Rules },
     /// Answer to C2S::List: every game currently hosted on this server.
     Rooms { games: Vec<GameInfo> },
+    /// Answer to C2S::Directory: live public servers + a human-readable
+    /// status line ("LIVE", "STALE - using cache", "DIRECTORY UNREACHABLE",
+    /// ...). `servers` is ping-verified; `status` explains the state.
+    Directory { servers: Vec<DirServer>, status: String },
+    /// Answer to C2S::ServerInfo (loopback connections only).
+    ServerInfo { advertising: bool, external: String, status: String, has_key: bool },
     /// A shoutbox message from another player.
     Chat { name: String, msg: String },
     /// An incoming trade offer, unicast to the target seat only.

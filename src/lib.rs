@@ -48,6 +48,11 @@ pub fn seed_now() -> u64 {
     }
 }
 pub mod font;
+/// Public server directory (fetch/parse/ping/write-back). Server-side
+/// only: it speaks plain HTTP + WebSocket to the outside world, which the
+/// browser client never does itself (the game server relays for it).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod directory;
 pub mod game;
 // Desktop networking (tokio + websocket); the browser client uses its own
 // WebSocket via web-sys, so this module is desktop-only.

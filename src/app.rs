@@ -5,7 +5,7 @@
 
 use crate::game::{BOARD, FreeParkingRule, Game, Kind, Language, Phase, Rules};
 use crate::netmap::{net_spawn, parse_server_addr, FirstCmd, NetBackend, NetCmd, NetEvent};
-use crate::protocol::GameInfo;
+use crate::protocol::{DirServer, GameInfo};
 use crate::render;
 use crate::render::{Camera, Scene};
 use crate::scene;
@@ -463,6 +463,16 @@ pub fn trade_finish(app: &mut App, accept: bool) {
 #[derive(Clone, Copy, PartialEq)]
 pub enum NetScreen { Off, Menu, Panel }
 
+/// This server's own directory/host status, as reported by the connected
+/// server (loopback connections only - C2S::ServerInfo -> S2C::ServerInfo).
+#[derive(Clone, Default)]
+pub struct SrvInfoView {
+    pub advertising: bool,
+    pub external: String,
+    pub status: String,
+    pub has_key: bool,
+}
+
 pub enum NetPopup {
     /// "X joined" - ask whether to leave the local game and enter (Y/N).
     Joined(String),
@@ -517,6 +527,18 @@ pub struct NetState {
     pub connecting: bool,
     pub connected: bool,
     pub games: Vec<GameInfo>,
+    /// PUBLIC SERVERS directory: ping-verified live servers, relayed by the
+    /// connected server (browsers cannot reach the directory API directly).
+    pub dir_servers: Vec<DirServer>,
+    /// Status line explaining the directory state ("LIVE", "STALE - ...",).
+    pub dir_status: String,
+    /// This server's directory/host status (loopback connections only);
+    /// powers the SERVER menu with the advertising toggle.
+    pub srv_info: Option<SrvInfoView>,
+    /// PUBLIC SERVERS directory overlay open? (network menu only)
+    pub dir_menu: bool,
+    /// SERVER (host settings) overlay open? Loopback connections only.
+    pub srv_menu: bool,
     pub last_list: f32,
     pub status: String,
     pub status_err: bool,
@@ -564,6 +586,11 @@ impl NetState {
             connecting: false,
             connected: false,
             games: Vec::new(),
+            dir_servers: Vec::new(),
+            dir_status: String::new(),
+            srv_info: None,
+            dir_menu: false,
+            srv_menu: false,
             last_list: 0.0,
             status: "ENTER A SERVER ADDRESS TO PLAY ONLINE".into(),
             status_err: false,
@@ -966,6 +993,16 @@ pub fn net_disconnect(app: &mut App) {
     }
 }
 
+/// Is the address field pointing at this machine? The SERVER overlay (host
+/// settings) is only offered for loopback connections - and the server
+/// refuses the admin messages from anywhere else anyway (belt and braces).
+fn addr_is_loopback(app: &App) -> bool {
+    match parse_server_addr(&app.net.addr) {
+        Some((host, _)) => matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"),
+        None => false,
+    }
+}
+
 pub fn net_event(app: &mut App, ev: NetEvent) {
     let n = &mut app.net;
     // set inside the match, acted on after the borrow of app.net ends
@@ -992,6 +1029,13 @@ pub fn net_event(app: &mut App, ev: NetEvent) {
                 n.client = None;
             }
             if let Some(g) = app.game.as_mut() { g.log(format!("NETWORK: {}", m)); }
+        }
+        NetEvent::Directory(servers, status) => {
+            n.dir_servers = servers;
+            n.dir_status = status;
+        }
+        NetEvent::ServerInfo { advertising, external, status, has_key } => {
+            n.srv_info = Some(SrvInfoView { advertising, external, status, has_key });
         }
         NetEvent::Rooms(games) => {
             n.connected = true;
@@ -1675,7 +1719,50 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     }
                 }
             } else if nsc == NetScreen::Menu {
-                if app.rules_menu {
+                if app.net.dir_menu || app.net.srv_menu {
+                    // the directory / server overlays sit on top of the
+                    // network menu: clicks and typing must never reach the
+                    // fields and buttons underneath
+                    inp.chars.clear();
+                    if inp.pressed_key(Key::Escape) {
+                        app.net.dir_menu = false;
+                        app.net.srv_menu = false;
+                    }
+                    if app.net.dir_menu {
+                        let dh = mpos.map(|(mx, my)| ui::dir_menu_hit(mx, my, W, H)).unwrap_or(ui::DirHit::None);
+                        if mouse_clicked {
+                            match dh {
+                                ui::DirHit::Row(i) => {
+                                    // explicit click: switch to that public server
+                                    if let Some(d) = app.net.dir_servers.get(i) {
+                                        if let Some((host, port)) = parse_server_addr(&d.addr) {
+                                            app.net.addr = host;
+                                            app.net.port = port.map(|p| p.to_string()).unwrap_or_else(|| "7777".into());
+                                            app.net.dir_menu = false;
+                                            net_connect(app);
+                                        }
+                                    }
+                                }
+                                ui::DirHit::Refresh => net_send(app, NetCmd::Directory),
+                                ui::DirHit::Close => app.net.dir_menu = false,
+                                ui::DirHit::None => {}
+                            }
+                        }
+                    }
+                    if app.net.srv_menu {
+                        let sh = mpos.map(|(mx, my)| ui::srv_menu_hit(mx, my, W, H)).unwrap_or(ui::SrvHit::None);
+                        if mouse_clicked {
+                            match sh {
+                                ui::SrvHit::Toggle => {
+                                    let cur = app.net.srv_info.as_ref().map(|i| i.advertising).unwrap_or(false);
+                                    net_send(app, NetCmd::SetAdvertise(!cur));
+                                }
+                                ui::SrvHit::Close => app.net.srv_menu = false,
+                                ui::SrvHit::None => {}
+                            }
+                        }
+                    }
+                } else if app.rules_menu {
                     // the house-rules modal sits on top of the network menu:
                     // only its rows / DONE answer; clicks and typing must
                     // never reach the fields and buttons underneath
@@ -1711,6 +1798,21 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                             // house rules for the game about to be hosted -
                             // the same modal as the local start menu's RULES
                             app.rules_menu = true;
+                        }
+                        ui::NetHit::Public => {
+                            // public-server directory overlay; the connected
+                            // server relays the ping-verified list
+                            if app.net.connected {
+                                app.net.dir_menu = true;
+                                net_send(app, NetCmd::Directory);
+                            }
+                        }
+                        ui::NetHit::Server => {
+                            // host-machine settings: loopback connections only
+                            if app.net.connected && addr_is_loopback(app) {
+                                app.net.srv_menu = true;
+                                net_send(app, NetCmd::ServerInfo);
+                            }
                         }
                         ui::NetHit::Back => {
                             app.net.screen = NetScreen::Off;
@@ -2413,6 +2515,7 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         connected: app.net.connected,
                         games: &app.net.games,
                         rules: rules_menu_rules(app),
+                        show_server_btn: addr_is_loopback(app),
                         hover: nh,
                     };
                     ui::draw_net_menu(fb, W, H, &view, app.time);
@@ -2436,6 +2539,20 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     let rr = rules_menu_rules(&app);
                     let ih = mpos.map(|(mx, my)| ui::ig::hit(mx, my, &rules_menu_hitctx(&app, app.net.screen == NetScreen::Panel))).unwrap_or(IHit::None);
                     ui::draw_rules_menu(fb, W, H, &rr, ih, app.time);
+                }
+                if app.net.dir_menu {
+                    // PUBLIC SERVERS overlay, topmost
+                    let dh = mpos.map(|(mx, my)| ui::dir_menu_hit(mx, my, W, H)).unwrap_or(ui::DirHit::None);
+                    ui::draw_dir_menu(fb, W, H, &app.net.dir_servers, &app.net.dir_status, dh, app.time);
+                }
+                if app.net.srv_menu {
+                    // SERVER (host settings) overlay, topmost; loopback only
+                    let sh = mpos.map(|(mx, my)| ui::srv_menu_hit(mx, my, W, H)).unwrap_or(ui::SrvHit::None);
+                    let (has_info, adv, ext, st, key) = match &app.net.srv_info {
+                        Some(i) => (true, i.advertising, i.external.clone(), i.status.clone(), i.has_key),
+                        None => (false, false, String::new(), String::new(), false),
+                    };
+                    ui::draw_srv_menu(fb, W, H, has_info, adv, &ext, &st, key, sh, app.time);
                 }
             }
             Some(g) => {

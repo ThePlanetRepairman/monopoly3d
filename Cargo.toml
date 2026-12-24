@@ -1,6 +1,6 @@
 [package]
 name = "monopoly3d"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2021"
 
 [lib]
@@ -32,6 +32,11 @@ futures-util = "0.3.34"
 minifb = { path = "vendor/minifb" }
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
 tokio-tungstenite = "0.30.0"
+# Blocking HTTP client for the public server directory (plainraw API).
+# Runs inside spawn_blocking so the async server never stalls; rustls
+# gives us HTTPS for free. Server-side only (the wasm client never talks
+# to the directory itself - the game server relays for it).
+ureq = "3"
 
 [profile.release]
 opt-level = 3

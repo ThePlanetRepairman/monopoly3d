@@ -3,7 +3,7 @@
 
 use crate::font;
 use crate::game::{FreeParkingRule, Game, Kind, Phase, Rules, PLAYER_COLORS};
-use crate::protocol::GameInfo;
+use crate::protocol::{DirServer, GameInfo};
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 { ((r as u32) << 16) | ((g as u32) << 8) | b as u32 }
 
@@ -171,7 +171,7 @@ pub enum NetPopupAction { Join, Later }
 
 /// Which element of the network menu the mouse is over / clicked.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum NetHit { None, Field(usize), Connect, Host, Join, Back, Game(usize), Rules }
+pub enum NetHit { None, Field(usize), Connect, Host, Join, Back, Game(usize), Rules, Public, Server }
 
 /// Shared layout so drawing and mouse picking never disagree.
 pub mod layout {
@@ -1597,6 +1597,9 @@ pub struct NetMenuView<'a> {
     /// House rules the host will use (the settings menu's RULES button
     /// edits exactly this; hosting sends it to the server).
     pub rules: Rules,
+    /// Show the SERVER (host settings) button? Only for loopback
+    /// connections - the server refuses the admin messages otherwise.
+    pub show_server_btn: bool,
     pub hover: NetHit,
 }
 
@@ -1609,6 +1612,11 @@ pub struct NetRects {
     pub join: (i64, i64, i64, i64),
     pub back: (i64, i64, i64, i64),
     pub rules: (i64, i64, i64, i64),
+    /// Top-left: opens the PUBLIC SERVERS directory overlay.
+    pub public: (i64, i64, i64, i64),
+    /// Next to PUBLIC: opens the SERVER (host settings) overlay; only
+    /// drawn for loopback connections.
+    pub server: (i64, i64, i64, i64),
 }
 
 pub fn net_menu_rects(w: usize, h: usize) -> NetRects {
@@ -1638,6 +1646,10 @@ pub fn net_menu_rects(w: usize, h: usize) -> NetRects {
         back: (x + 602, y + 462, 68, 50),
         // top-right corner: the title is centred, so this stays clear of it
         rules: (x + cw - 170, y + 34, 140, 40),
+        // top-left: PUBLIC (directory) and SERVER (host settings, loopback
+        // only). Kept left of the centred title and above the subtitle.
+        public: (x + 30, y + 30, 120, 36),
+        server: (x + 160, y + 30, 120, 36),
     }
 }
 
@@ -1659,6 +1671,10 @@ pub fn net_menu_hit(mx: i64, my: i64, w: usize, h: usize) -> NetHit {
     if nr(mx, my, x, y, rw, rh) { return NetHit::Back; }
     let (x, y, rw, rh) = r.rules;
     if nr(mx, my, x, y, rw, rh) { return NetHit::Rules; }
+    let (x, y, rw, rh) = r.public;
+    if nr(mx, my, x, y, rw, rh) { return NetHit::Public; }
+    let (x, y, rw, rh) = r.server;
+    if nr(mx, my, x, y, rw, rh) { return NetHit::Server; }
     NetHit::None
 }
 
@@ -1700,7 +1716,7 @@ pub fn draw_net_menu(fb: &mut [u32], w: usize, h: usize, v: &NetMenuView, t: f32
     dim_screen(fb, w, h, 4, rgb(6, 9, 18));
     let r = net_menu_rects(w, h);
     menu_card(fb, w, h, r.card.0, r.card.1, r.card.2, r.card.3, "NETWORK", 3);
-    text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 62,
+    text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 70,
         "PLAY MONOPOLY OVER THE INTERNET", 1, rgb(150, 165, 200));
     let hovf = |i: usize| v.hover == NetHit::Field(i);
     draw_field(fb, w, h, r.fields[0], "SERVER  (IP OR URL)", v.addr, "e.g. 192.168.1.50  OR  play.example.com", v.focus == Some(0), hovf(0), t);
@@ -1757,6 +1773,12 @@ pub fn draw_net_menu(fb: &mut [u32], w: usize, h: usize, v: &NetMenuView, t: f32
     text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 442,
         &rules_summary(&v.rules), 1, rgb(150, 175, 210));
     btn(fb, w, h, r.rules, "RULES", false, false, v.hover == NetHit::Rules, t);
+    // PUBLIC: the ping-verified public-server directory (relayed by this
+    // server). SERVER: host-machine settings, loopback connections only.
+    btn(fb, w, h, r.public, "PUBLIC", !v.connected, false, v.hover == NetHit::Public && v.connected, t);
+    if v.show_server_btn {
+        btn(fb, w, h, r.server, "SERVER", !v.connected, false, v.hover == NetHit::Server && v.connected, t);
+    }
 
     let conn_dis = v.connecting;
     btn(fb, w, h, r.connect, "CONNECT", conn_dis, false, v.hover == NetHit::Connect, t);
@@ -2135,4 +2157,175 @@ pub fn draw_net_popup(fb: &mut [u32], w: usize, h: usize, v: &NetPopupView,
         text_center_shadow(fb, w, h, x + rw / 2, y + rh - 30,
             "CLICK OR PRESS ANY KEY TO CONTINUE", 1, rgb(130, 145, 175));
     }
+}
+
+// ---------- PUBLIC SERVERS directory overlay ----------
+//
+// The ping-verified list of other Monopoly servers on the internet,
+// relayed by the server we are connected to (browsers cannot fetch the
+// directory API themselves - CORS). Untrusted input: rows are only ever
+// DISPLAYED and connected to on an explicit click.
+
+/// Hit results for the directory overlay.
+#[derive(PartialEq)]
+pub enum DirHit { None, Row(usize), Refresh, Close }
+
+pub struct DirRects {
+    pub card: (i64, i64, i64, i64),
+    pub rows: [(i64, i64, i64, i64); 8],
+    pub refresh: (i64, i64, i64, i64),
+    pub close: (i64, i64, i64, i64),
+}
+
+pub fn dir_menu_rects(w: usize, h: usize) -> DirRects {
+    let cw = 660;
+    let ch = 460;
+    let x = (w as i64 - cw) / 2;
+    let y = (h as i64 - ch) / 2;
+    let mut rows = [(0i64, 0i64, 0i64, 0i64); 8];
+    for (i, row) in rows.iter_mut().enumerate() {
+        *row = (x + 30, y + 92 + i as i64 * 36, 600, 32);
+    }
+    DirRects {
+        card: (x, y, cw, ch),
+        rows,
+        refresh: (x + 30, y + 398, 160, 44),
+        close: (x + 470, y + 398, 160, 44),
+    }
+}
+
+pub fn dir_menu_hit(mx: i64, my: i64, w: usize, h: usize) -> DirHit {
+    let r = dir_menu_rects(w, h);
+    for (i, (x, y, rw, rh)) in r.rows.iter().enumerate() {
+        if nr(mx, my, *x, *y, *rw, *rh) { return DirHit::Row(i); }
+    }
+    let (x, y, rw, rh) = r.refresh;
+    if nr(mx, my, x, y, rw, rh) { return DirHit::Refresh; }
+    let (x, y, rw, rh) = r.close;
+    if nr(mx, my, x, y, rw, rh) { return DirHit::Close; }
+    DirHit::None
+}
+
+pub fn draw_dir_menu(fb: &mut [u32], w: usize, h: usize, servers: &[DirServer], status: &str, hov: DirHit, t: f32) {
+    dim_screen(fb, w, h, 4, rgb(6, 9, 18));
+    let r = dir_menu_rects(w, h);
+    menu_card(fb, w, h, r.card.0, r.card.1, r.card.2, r.card.3, "PUBLIC SERVERS", 3);
+    // status line from the server: LIVE / cached copy / unreachable / ...
+    let scol = if status.contains("LIVE") { rgb(150, 220, 170) } else { rgb(230, 190, 120) };
+    text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 66, status, 1, scol);
+    if servers.is_empty() {
+        text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 180,
+            "NO SERVERS LISTED YET", 2, rgb(150, 165, 200));
+        text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 222,
+            "SERVERS JOIN THE SHARED LIST THEMSELVES - CHECK BACK LATER", 1, rgb(120, 134, 160));
+        text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 244,
+            "YOUR OWN SERVER CAN DO THE SAME: RUN IT WITH --SETUP", 1, rgb(120, 134, 160));
+    } else {
+        for (i, d) in servers.iter().enumerate().take(8) {
+            let (rx, ry, rw, rh) = r.rows[i];
+            let is_hov = hov == DirHit::Row(i);
+            let (top, bot, brd) = if is_hov {
+                (mix(rgb(46, 58, 88), rgb(255, 255, 255), 0.22), rgb(26, 34, 56), GOLD)
+            } else {
+                (rgb(24, 32, 54), rgb(16, 22, 40), rgb(70, 90, 130))
+            };
+            gloss_rect(fb, w, h, rx, ry, rw, rh, 6, top, bot, brd);
+            let addr: String = d.addr.chars().take(30).collect();
+            text_shadow(fb, w, h, rx + 12, ry + (rh - 14) / 2, &addr, 2, rgb(235, 240, 250));
+            let st = "CLICK TO CONNECT";
+            let stc = if is_hov { GOLD } else { rgb(140, 220, 160) };
+            text_shadow(fb, w, h, rx + rw - 12 - st.len() as i64 * 7, ry + (rh - 14) / 2, st, 1, stc);
+        }
+        if servers.len() > 8 {
+            text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 382,
+                &format!("SHOWING 8 OF {} LIVE SERVERS", servers.len()), 1, rgb(150, 165, 195));
+        }
+    }
+    btn(fb, w, h, r.refresh, "REFRESH", false, false, hov == DirHit::Refresh, t);
+    btn(fb, w, h, r.close, "CLOSE", false, false, hov == DirHit::Close, t);
+}
+
+// ---------- SERVER (host settings) overlay, loopback only ----------
+//
+// The host-machine view of the public-directory settings: advertising
+// on/off, the external address, the directory status and whether an edit
+// key is configured. The server only ever answers these messages from
+// localhost, and the button is only drawn for loopback connections.
+
+/// Hit results for the server-settings overlay.
+#[derive(PartialEq)]
+pub enum SrvHit { None, Toggle, Close }
+
+pub struct SrvRects {
+    pub card: (i64, i64, i64, i64),
+    pub toggle: (i64, i64, i64, i64),
+    pub close: (i64, i64, i64, i64),
+}
+
+pub fn srv_menu_rects(w: usize, h: usize) -> SrvRects {
+    let cw = 600;
+    let ch = 430;
+    let x = (w as i64 - cw) / 2;
+    let y = (h as i64 - ch) / 2;
+    SrvRects {
+        card: (x, y, cw, ch),
+        toggle: (x + 30, y + 340, 280, 48),
+        close: (x + 340, y + 340, 230, 48),
+    }
+}
+
+pub fn srv_menu_hit(mx: i64, my: i64, w: usize, h: usize) -> SrvHit {
+    let r = srv_menu_rects(w, h);
+    let (x, y, rw, rh) = r.toggle;
+    if nr(mx, my, x, y, rw, rh) { return SrvHit::Toggle; }
+    let (x, y, rw, rh) = r.close;
+    if nr(mx, my, x, y, rw, rh) { return SrvHit::Close; }
+    SrvHit::None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_srv_menu(fb: &mut [u32], w: usize, h: usize, has_info: bool, advertising: bool,
+                     external: &str, status: &str, has_key: bool, hov: SrvHit, t: f32) {
+    dim_screen(fb, w, h, 4, rgb(6, 9, 18));
+    let r = srv_menu_rects(w, h);
+    menu_card(fb, w, h, r.card.0, r.card.1, r.card.2, r.card.3, "SERVER", 3);
+    text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 66,
+        "HOST-MACHINE SETTINGS - ONLY AVAILABLE VIA LOCALHOST", 1, rgb(150, 165, 200));
+    if !has_info {
+        text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 180,
+            "WAITING FOR SERVER INFO...", 2, rgb(150, 165, 200));
+        btn(fb, w, h, r.toggle, "TURN ADVERTISING ON", true, false, false, t);
+        btn(fb, w, h, r.close, "CLOSE", false, false, hov == SrvHit::Close, t);
+        return;
+    }
+    let lx = r.card.0 + 40;
+    let vx = r.card.0 + 260;
+    let ly = r.card.1 + 104;
+    // advertising state
+    text_shadow(fb, w, h, lx, ly, "ADVERTISING", 1, rgb(150, 170, 205));
+    text_shadow(fb, w, h, vx, ly - 2, if advertising { "ON" } else { "OFF" }, 2,
+        if advertising { rgb(140, 220, 160) } else { rgb(150, 158, 176) });
+    // external address
+    text_shadow(fb, w, h, lx, ly + 40, "EXTERNAL ADDRESS", 1, rgb(150, 170, 205));
+    let ext = if external.is_empty() { "NOT SET" } else { external };
+    text_shadow(fb, w, h, vx, ly + 38, ext, 2, rgb(235, 240, 250));
+    // directory status (long: render at scale 1, truncated)
+    text_shadow(fb, w, h, lx, ly + 80, "DIRECTORY", 1, rgb(150, 170, 205));
+    let st: String = status.chars().take(44).collect();
+    text_shadow(fb, w, h, vx, ly + 80, &st, 1, rgb(190, 205, 230));
+    // edit key presence
+    text_shadow(fb, w, h, lx, ly + 120, "EDIT KEY", 1, rgb(150, 170, 205));
+    text_shadow(fb, w, h, vx, ly + 118, if has_key { "SET" } else { "MISSING" }, 2,
+        if has_key { rgb(140, 220, 160) } else { rgb(250, 150, 130) });
+    // warning: advertising without a key can never add us to the list
+    if advertising && !has_key {
+        text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 268,
+            "NO EDIT KEY: THIS SERVER CANNOT BE ADDED TO THE SHARED LIST", 1, rgb(250, 170, 120));
+        text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 288,
+            "ASK THE PROJECT MAINTAINER FOR ONE - SEE THE README", 1, rgb(150, 165, 195));
+    }
+    btn(fb, w, h, r.toggle,
+        if advertising { "TURN ADVERTISING OFF" } else { "TURN ADVERTISING ON" },
+        false, advertising, hov == SrvHit::Toggle, t);
+    btn(fb, w, h, r.close, "CLOSE", false, false, hov == SrvHit::Close, t);
 }

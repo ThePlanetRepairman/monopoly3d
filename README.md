@@ -53,6 +53,54 @@ room, every client sees them, and the server enforces them once play starts:
   board and FREE PARKING pays out the pot), *official* (nothing happens),
   or *bank $200* (a fixed payout from the bank)
 
+## Public server directory
+
+Every server can browse a **shared list of Monopoly servers on the
+internet** and hop straight into one: in the NETWORK menu, click **PUBLIC**.
+The list is ping-verified - an entry only survives if its server actually
+answers - so dead or moved servers drop out on their own within a cycle.
+
+* **Browsing is always on and harmless.** Your server fetches the shared
+  list and shows it; nothing about your machine is published.
+* **Advertising is opt-in, per host.** Only a server whose owner ran the
+  setup wizard (or passed `--advertise` *and* set a public IP) writes
+  itself into the shared list. The default is OFF - your IP never leaves
+  your machine without an explicit yes.
+* **Self-cleaning list.** Every advertising server re-checks all other
+  entries each cycle and removes dead ones from the shared file, so the
+  list repairs itself even if it is ever vandalised. Before anything is
+  treated as "deleted", the directory *site* itself is probed - a down
+  website or your own offline network never triggers a wipe.
+
+### Host setup: `--setup`
+
+```sh
+./target/release/monopoly3d-server --setup
+```
+
+A guided wizard walks through the two things that actually stop a home
+server from being reachable: **router port forwarding** (step-by-step,
+including the DHCP reservation tip) and **consent to publish your public
+IP** (looked up for you, or typed by hand). It explains CGNAT honestly -
+most home lines, in the Netherlands included, have no public IP to forward
+to - and ends with a mobile-data reachability test so you *know* it works.
+The wizard also stores an optional **edit key** (handed out by the project
+maintainer); without one a server can browse the list but cannot add
+itself to it.
+
+In-game (loopback connections only): the NETWORK menu grows a **SERVER**
+button showing advertising state, external address, directory status and
+key presence, with a single toggle for advertising. The server refuses
+these settings from anywhere but localhost, so strangers cannot flip your
+host config.
+
+Other switches: `--config <file>` (default `monopoly3d-server.conf`),
+`--advertise` / `--no-advertise` to override the stored choice.
+
+Trust model: directory entries are untrusted input. They are displayed
+and pinged - never auto-connected to - and a browser client cannot reach
+the directory API itself (the game server relays for it, CORS and all).
+
 ## Quick start
 
 ```sh
@@ -64,6 +112,7 @@ cargo build --release
 # server for online play - also serves the browser client
 ./target/release/monopoly3d-server              # dual-stack, port 7777
 ./target/release/monopoly3d-server --bind 127.0.0.1:7777
+./target/release/monopoly3d-server --setup      # guided public-directory setup
 ```
 
 Then open `http://localhost:7777/` in a browser, or run the native client and
@@ -137,12 +186,13 @@ game-over, and shuts everything down.
 
 ## Pre-compiled binaries (x86-64 Linux)
 
-Ready-made client and server for v0.7.2 are attached to the
-[v0.7.2 release](../../releases/tag/v0.7.2):
+Ready-made client and server for v0.8.0 are attached to the
+[v0.8.0 release](../../releases/tag/v0.8.0):
 
-- `monopoly3d-x86_64-linux-v0.7.2` - the game/client (~54 MB)
-- `monopoly3d-server-x86_64-linux-v0.7.2` - dedicated server + browser
-  client (~15 MB; listens on port 7777, serves http://host:7777/)
+- `monopoly3d-x86_64-linux-v0.8.0` - the game/client (~54 MB)
+- `monopoly3d-server-x86_64-linux-v0.8.0` - dedicated server + browser
+  client (~20 MB; listens on port 7777, serves http://host:7777/, includes
+  the public-directory agent and the `--setup` wizard)
 
 After downloading, make them executable with `chmod +x <file>` and run. They
 work on any modern x86-64 CPU (Intel or AMD, including Ryzen). The client is

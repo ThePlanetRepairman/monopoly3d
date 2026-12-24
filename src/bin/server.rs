@@ -46,11 +46,24 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{accept_async_with_config, WebSocketStream};
 
+use std::path::{Path, PathBuf};
+
+use monopoly3d_lib::directory::{load_config, save_config, CfgShared, DirShared, DirState};
 use monopoly3d_lib::game::{Game, Kind, Phase, Rules, BOARD, AUCTION_STEP};
 use monopoly3d_lib::protocol::{sanitize_game, sanitize_name, C2S, GameInfo, S2C};
 
 type Ws = WebSocketStream<PeekedStream>;
 type Sink = futures_util::stream::SplitSink<Ws, WsMsg>;
+
+/// Runtime bag for the public-server directory: the shared config, the
+/// live ping-verified directory view, and the config file path (needed to
+/// persist flips from the loopback-only SERVER menu).
+struct DirHub {
+    cfg: CfgShared,
+    state: DirShared,
+    config_path: PathBuf,
+}
+type HubShared = Arc<DirHub>;
 
 /// Largest HTTP request head we read before deciding (anti-slowloris).
 const MAX_HTTP_HEAD: usize = 8 * 1024;
@@ -377,7 +390,7 @@ fn spawn_pump(mut sink: Sink, mut rx: mpsc::UnboundedReceiver<S2C>) {
     });
 }
 
-async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browses: Browses, addr: SocketAddr) {
+async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browses: Browses, hub: HubShared, addr: SocketAddr) {
     // per-address connection cap: refuses flood attempts before any parsing.
     // The wrapper releases the slot no matter how the session ends, so no
     // exit path can leak one (an earlier version leaked on every early
@@ -392,14 +405,14 @@ async fn handle_conn(stream: TcpStream, rooms: Rooms, counts: ConnCounts, browse
         }
         *n += 1;
     }
-    conn_session(stream, rooms, browses, addr).await;
+    conn_session(stream, rooms, browses, hub, addr).await;
     let mut c = counts.lock().await;
     if let Some(n) = c.get_mut(&addr.ip()) {
         *n = n.saturating_sub(1);
     }
 }
 
-async fn conn_session(stream: TcpStream, rooms: Rooms, browses: Browses, addr: SocketAddr) {
+async fn conn_session(stream: TcpStream, rooms: Rooms, browses: Browses, hub: HubShared, addr: SocketAddr) {
     // One port, two protocols: peek at the request head first. A WebSocket
     // upgrade gets the game server; a plain HTTP GET gets the embedded
     // browser-client page. HTTP connections never join the shoutbox.
@@ -502,7 +515,7 @@ async fn conn_session(stream: TcpStream, rooms: Rooms, browses: Browses, addr: S
         };
 
         let tx2 = tx.clone();
-        handle_message(&mut conn, &tx2, &rooms, &browses, c2s, &addr).await;
+        handle_message(&mut conn, &tx2, &rooms, &browses, &hub, c2s, &addr).await;
     }
 
     // on disconnect: keep the seat (token) so the player can reconnect,
@@ -670,6 +683,7 @@ async fn handle_message(
     tx: &mpsc::UnboundedSender<S2C>,
     rooms: &Rooms,
     browses: &Browses,
+    hub: &HubShared,
     c2s: C2S,
     addr: &SocketAddr,
 ) {
@@ -1306,10 +1320,62 @@ async fn handle_message(
             }
         }
 
+        C2S::Directory => {
+            // relay the server's ping-verified directory view; browsers
+            // cannot fetch the directory API themselves (CORS)
+            let cfg = hub.cfg.lock().await;
+            if !cfg.directory {
+                send(S2C::Directory { servers: Vec::new(), status: "DIRECTORY DISABLED ON THIS SERVER".into() });
+                return;
+            }
+            let st = hub.state.lock().await;
+            send(S2C::Directory { servers: st.servers.clone(), status: st.status.clone() });
+        }
+        C2S::ServerInfo => {
+            if !addr.ip().is_loopback() {
+                send(S2C::Err { m: "SERVER settings are host-machine only (connect from localhost)".into() });
+                return;
+            }
+            send_server_info(hub, send).await;
+        }
+        C2S::SetAdvertise { on } => {
+            if !addr.ip().is_loopback() {
+                send(S2C::Err { m: "SERVER settings are host-machine only (connect from localhost)".into() });
+                return;
+            }
+            {
+                let mut cfg = hub.cfg.lock().await;
+                cfg.advertise = on;
+                if let Err(e) = save_config(&hub.config_path, &cfg) {
+                    eprintln!("[srv] could not persist advertise={}: {}", on, e);
+                }
+            }
+            eprintln!("[{}] advertising set to {} via loopback menu", addr, on);
+            send_server_info(hub, send).await;
+        }
+
         C2S::Ping => {
             send(S2C::Pong);
         }
     }
+}
+
+/// Answer to C2S::ServerInfo (loopback connections only). Lock order is
+/// always cfg -> state, matching every other site that touches both.
+async fn send_server_info(hub: &HubShared, send: impl Fn(S2C)) {
+    let cfg = hub.cfg.lock().await;
+    let st = hub.state.lock().await;
+    let external = if cfg.external_ip.trim().is_empty() {
+        "not set - run --setup".to_string()
+    } else {
+        format!("{}:{}", cfg.external_ip.trim(), cfg.external_port)
+    };
+    send(S2C::ServerInfo {
+        advertising: cfg.advertise,
+        external,
+        status: if st.status.is_empty() { "WAITING FOR FIRST DIRECTORY CYCLE".to_string() } else { st.status.clone() },
+        has_key: !cfg.edit_key.is_empty(),
+    });
 }
 
 // ---------- AI driver ----------
@@ -1382,6 +1448,26 @@ async fn main() {
         // browser that resolves "localhost" to ::1 first still gets through
         .unwrap_or_else(|| "[::]:7777".to_string());
 
+    // ---- public directory: config file + optional setup wizard ----
+    let config_path = args
+        .iter()
+        .position(|a| a == "--config")
+        .and_then(|i| args.get(i + 1).cloned())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("monopoly3d-server.conf"));
+    if args.iter().any(|a| a == "--setup") {
+        run_setup(&config_path);
+        return;
+    }
+    let mut cfg = load_config(&config_path);
+    if args.iter().any(|a| a == "--advertise") {
+        cfg.advertise = true;
+    }
+    if args.iter().any(|a| a == "--no-advertise") {
+        cfg.advertise = false;
+    }
+    let dir_on = cfg.directory;
+
     println!("MONOPOLY 3D server v{}", env!("CARGO_PKG_VERSION"));
     println!("  listening on {}", bind);
     let (hostpart, portpart) = bind.rsplit_once(':').unwrap_or((bind.as_str(), "7777"));
@@ -1396,6 +1482,16 @@ async fn main() {
     println!("  - names and game names sanitised on client AND server (ASCII allow-list)");
     println!("  - no filesystem, no shell, no saved data");
     println!("  firewall hint: open ONLY this port, e.g.  ufw allow 7777/tcp");
+    if cfg.advertise {
+        let ext = if cfg.external_ip.trim().is_empty() {
+            "UNKNOWN - run --setup".to_string()
+        } else {
+            format!("{}:{}", cfg.external_ip.trim(), cfg.external_port)
+        };
+        println!("  public directory: ADVERTISING as {} (config: {})", ext, config_path.display());
+    } else {
+        println!("  public directory: browse-only, NOT advertising (opt in with --setup)");
+    }
 
     let listener = match TcpListener::bind(&bind).await {
         Ok(l) => l,
@@ -1412,6 +1508,13 @@ async fn main() {
     let rooms: Rooms = Arc::new(Mutex::new(HashMap::new()));
     let counts: ConnCounts = Arc::new(Mutex::new(HashMap::new()));
     let browses: Browses = Arc::new(Mutex::new(Vec::new()));
+    // ---- public directory agent: fetch + ping-clean + (opt-in) write-back ----
+    let dir_cfg: CfgShared = Arc::new(Mutex::new(cfg));
+    let dir_state: DirShared = Arc::new(Mutex::new(DirState::default()));
+    let hub: HubShared = Arc::new(DirHub { cfg: dir_cfg.clone(), state: dir_state.clone(), config_path: config_path.clone() });
+    if dir_on {
+        tokio::spawn(monopoly3d_lib::directory::directory_agent(dir_cfg, dir_state, config_path));
+    }
     tokio::spawn(ai_driver(rooms.clone()));
 
     // periodic cleanup: rooms nobody is connected to are removed, started
@@ -1436,8 +1539,219 @@ async fn main() {
         let rooms = rooms.clone();
         let counts = counts.clone();
         let browses = browses.clone();
+        let hub = hub.clone();
         tokio::spawn(async move {
-            handle_conn(stream, rooms, counts, browses, addr).await;
+            handle_conn(stream, rooms, counts, browses, hub, addr).await;
         });
     }
+}
+
+// ---------- setup wizard (--setup) ----------
+//
+// A noob-friendly guided tour through the two things that actually stop a
+// home server from joining the public directory: the router port forward
+// and the consent to publish an IP. Every step explains itself, the risky
+// default is OFF until the host says yes, and the CGNAT reality of most
+// home ISPs is stated plainly instead of being discovered by
+// disappointment later.
+
+fn ask_line(prompt: &str) -> String {
+    use std::io::Write;
+    print!("{} ", prompt);
+    let _ = std::io::stdout().flush();
+    let mut s = String::new();
+    match std::io::stdin().read_line(&mut s) {
+        Ok(0) | Err(_) => String::new(),
+        _ => s.trim().to_string(),
+    }
+}
+
+fn ask_yn(prompt: &str, default_yes: bool) -> bool {
+    let a = ask_line(&format!("{} [{}]", prompt, if default_yes { "Y/n" } else { "y/N" }));
+    match a.to_ascii_lowercase().as_str() {
+        "" => default_yes,
+        "y" | "yes" | "j" | "ja" => true,
+        _ => false,
+    }
+}
+
+/// The IP this machine would use to reach the internet - no packets are
+/// sent; UDP connect() only picks the route and reports the local address.
+fn detect_local_ip() -> String {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("8.8.8.8:80")?;
+            Ok(s.local_addr().map(|a| a.ip().to_string()).unwrap_or_default())
+        })
+        .unwrap_or_else(|_| "127.0.0.1".to_string())
+}
+
+/// Public IP via api.ipify.org (only called after explicit consent).
+fn fetch_external_ip() -> Option<String> {
+    let r = ureq::get("https://api.ipify.org?format=json")
+        .header("User-Agent", concat!("monopoly3d-server/", env!("CARGO_PKG_VERSION")))
+        .call()
+        .ok()?;
+    let mut body = r.into_body();
+    let s = body.read_to_string().ok()?;
+    let v: serde_json::Value = serde_json::from_str(&s).ok()?;
+    v.get("ip")?.as_str().map(|x| x.to_string())
+}
+
+/// Private (LAN) or CGNAT (100.64.0.0/10) addresses mean "no public IP":
+/// port forwarding cannot work behind them. Unparseable -> treat as suspect.
+fn is_private_or_cgnat(s: &str) -> bool {
+    match s.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => {
+            let o = ip.octets();
+            ip.is_private() || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        Err(_) => true,
+    }
+}
+
+fn run_setup(config_path: &Path) {
+    println!();
+    println!("  MONOPOLY 3D - public directory setup wizard");
+    println!("  ============================================");
+    println!();
+    println!("  The PUBLIC DIRECTORY is a shared list of Monopoly servers that");
+    println!("  players can browse from anyone's lobby. This wizard decides");
+    println!("  whether YOUR server joins it. Nothing happens without your");
+    println!("  explicit yes at every step.");
+    println!();
+
+    let mut cfg = load_config(config_path);
+
+    // [1] local picture
+    let local_ip = detect_local_ip();
+    println!("  [1] LOCAL NETWORK");
+    println!("      This machine's local IP: {}", local_ip);
+    println!("      Players on your own Wi-Fi/LAN can already reach you at");
+    println!("      {}:{} right now - no wizard needed for them.", local_ip, cfg.external_port);
+    println!();
+
+    // [2] consent
+    println!("  [2] CONSENT");
+    println!("      Joining the public directory means your PUBLIC IP and port");
+    println!("      become visible to everyone on the internet who reads the");
+    println!("      list. Strangers could then scan, probe or attack that");
+    println!("      address. This is your decision, not the game's.");
+    if !ask_yn("      Advertise this server in the public directory?", false) {
+        cfg.advertise = false;
+        match save_config(config_path, &cfg) {
+            Ok(()) => println!("\n      Saved: advertising OFF ({}).", config_path.display()),
+            Err(e) => println!("\n      Could not save config: {}", e),
+        }
+        println!("      The server stays LAN-only. Run --setup again any time.");
+        return;
+    }
+    cfg.advertise = true;
+    println!();
+
+    // [3] external port
+    let p = ask_line(&format!("  [3] Which public port should players use? (default {})", cfg.external_port));
+    if let Ok(n) = p.parse::<u16>() {
+        cfg.external_port = n;
+    }
+    println!("      Using port {}.", cfg.external_port);
+    println!();
+
+    // [4] external IP
+    println!("  [4] YOUR PUBLIC IP");
+    println!("      Players need the PUBLIC address of your router - not the");
+    println!("      local {} one.", local_ip);
+    let ext = if ask_yn("      May I look it up at api.ipify.org?", true) {
+        match fetch_external_ip() {
+            Some(ip) => {
+                println!("      Looks like your public IP is: {}", ip);
+                if ask_yn("      Use that?", true) {
+                    ip
+                } else {
+                    ask_line("      Type the IP instead:")
+                }
+            }
+            None => {
+                println!("      Lookup failed (offline? firewall?).");
+                ask_line("      Type your public IP:")
+            }
+        }
+    } else {
+        println!("      Skipped. Type it manually (find it at 'what is my ip'):");
+        ask_line("      Public IP:")
+    };
+    if ext.is_empty() {
+        println!("      No IP given - advertising stays OFF until you set external_ip");
+        println!("      in {} by hand.", config_path.display());
+        cfg.advertise = false;
+    } else if is_private_or_cgnat(&ext) {
+        println!();
+        println!("      WARNING: {} is a private or CGNAT address.", ext);
+        println!("      Most home internet (including many Dutch providers) puts");
+        println!("      you behind CGNAT: there is NO public IP to forward to, and");
+        println!("      port forwarding will not work. Players on the internet");
+        println!("      likely cannot reach this server at all.");
+        if !ask_yn("      Continue anyway?", false) {
+            cfg.advertise = false;
+            let _ = save_config(config_path, &cfg);
+            println!("      Saved: advertising OFF.");
+            return;
+        }
+        cfg.external_ip = ext;
+    } else {
+        cfg.external_ip = ext;
+    }
+    println!();
+
+    // [5] port forwarding
+    println!("  [5] ROUTER PORT FORWARDING (the step everybody forgets)");
+    println!("      For players to reach you, your router must forward");
+    println!("      TCP port {} to {}:{}.", cfg.external_port, local_ip, cfg.external_port);
+    println!("      1. Open your router's admin page (often http://192.168.1.1");
+    println!("         or http://192.168.0.1 - printed on the router sticker)");
+    println!("      2. Look for 'Port Forwarding', 'Virtual Servers', 'NAT'");
+    println!("         or under 'Gaming'/'Advanced'");
+    println!("      3. Add a rule: external TCP {} -> internal {} port {}",
+        cfg.external_port, local_ip, cfg.external_port);
+    println!("      4. Save. Your router may also need the server's local IP");
+    println!("         to stay fixed (DHCP reservation) - same menu usually.");
+    println!();
+
+    // [6] reachability test
+    println!("  [6] TEST REACHABILITY (do NOT skip)");
+    println!("      Take a phone OFF this Wi-Fi (mobile data!), open:");
+    if !cfg.external_ip.is_empty() {
+        println!("          http://{}:{}/", cfg.external_ip, cfg.external_port);
+    } else {
+        println!("          http://<your-public-ip>:/{}/", cfg.external_port);
+    }
+    println!("      You should see the Monopoly 3D page. If not, the forward");
+    println!("      is missing or your ISP blocks inbound connections (CGNAT).");
+    let _ = ask_yn("      Did the page load on mobile data?", false);
+    println!();
+
+    // [7] edit key
+    println!("  [7] DIRECTORY WRITE-BACK (optional)");
+    println!("      To ADD your server to the shared list automatically, the");
+    println!("      directory needs an edit key (the project maintainer hands");
+    println!("      it out - see the README). Without a key your server can");
+    println!("      still BROWSE the public list, but cannot join it.");
+    let k = ask_line("      Edit key (Enter to skip):");
+    if !k.is_empty() {
+        cfg.edit_key = k;
+        println!("      Key stored in {} - keep that file private!", config_path.display());
+    }
+    println!();
+
+    // save + summary
+    match save_config(config_path, &cfg) {
+        Ok(()) => println!("      Saved to {}.", config_path.display()),
+        Err(e) => println!("      COULD NOT SAVE ({}): {}", config_path.display(), e),
+    }
+    println!();
+    println!("  Summary: advertise={} external={} edit_key={}",
+        cfg.advertise,
+        if cfg.external_ip.is_empty() { "unset".to_string() } else { format!("{}:{}", cfg.external_ip, cfg.external_port) },
+        if cfg.edit_key.is_empty() { "none".to_string() } else { "set".to_string() });
+    println!("  Restart the server to apply. Done - have fun hosting!");
 }

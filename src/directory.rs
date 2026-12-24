@@ -1,0 +1,671 @@
+//! Public server directory (server/desktop side only).
+//!
+//! Every Monopoly server can act as a node in a decentralized lobby:
+//! it fetches a shared list of server addresses (a plain text file on
+//! plainraw.com by default), pings every entry to prove it is still a
+//! live Monopoly server, and - only if the host explicitly opted in and
+//! supplied an edit key - writes the cleaned list back so dead entries
+//! disappear and fresh ones appear.
+//!
+//! Design rules (agreed with the user):
+//! *  Listing is OFF by default. Advertising needs explicit consent.
+//! *  The shared file is UNTRUSTED INPUT: every entry is ping-verified
+//!    before it is shown; unparseable lines are dropped silently.
+//! *  Connection check: before treating a missing/empty list as "deleted"
+//!    (and falling back to cache / reseed), the site itself is probed. A
+//!    failed probe means "site down OR our network down" - never trigger
+//!    recovery procedures for that, just keep using the cached copy.
+//! *  All blocking HTTP (ureq) runs inside spawn_blocking; the server is
+//!    async and must never stall a worker.
+//!
+//! The pure logic (parse / render / classify / config) lives at the top
+//! and is unit-tested; the IO helpers at the bottom are thin wrappers.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::Mutex;
+
+use crate::netmap::parse_server_addr;
+use crate::protocol::{C2S, DirServer};
+
+pub const DEFAULT_DIRECTORY_URL: &str = "https://plainraw.com/raw/b3c49b5a1e97";
+pub const DEFAULT_API_BASE: &str = "https://api.plainraw.com/api";
+pub const DEFAULT_INTERVAL_SECS: u64 = 300;
+/// Minimum seconds between two writes to the shared list (rate limit).
+pub const WRITE_COOLDOWN_SECS: u64 = 600;
+/// Cycles to skip after a 429 from the directory API.
+pub const BACKOFF_CYCLES: u32 = 3;
+
+fn user_agent() -> String {
+    concat!("monopoly3d-server/", env!("CARGO_PKG_VERSION")).to_string()
+}
+
+// ---------------------------------------------------------------- config
+
+/// Server directory configuration. Plain `key = value` lines (no TOML dep);
+/// `#` or `//` start a comment. Loaded at startup, editable live through
+/// the loopback-only SERVER menu (which persists back to the same file).
+#[derive(Clone, Debug)]
+pub struct DirConfig {
+    /// Browse the public list at all? (read-only, harmless) - default on.
+    pub directory: bool,
+    /// Advertise this server in the shared list - default OFF (consent).
+    pub advertise: bool,
+    /// Raw URL of the shared list.
+    pub directory_url: String,
+    /// API base for write-back (update endpoint hangs off this).
+    pub api_base: String,
+    /// Edit key for the shared snippet. Empty = browse-only, never write.
+    pub edit_key: String,
+    /// Public address to advertise (set by the --setup wizard). Empty =
+    /// do not advertise even if advertise=true (nothing sensible to add).
+    pub external_ip: String,
+    /// Public port that maps to this server.
+    pub external_port: u16,
+    /// Seconds between directory cycles.
+    pub interval_secs: u64,
+}
+
+impl Default for DirConfig {
+    fn default() -> Self {
+        DirConfig {
+            directory: true,
+            advertise: false,
+            directory_url: DEFAULT_DIRECTORY_URL.to_string(),
+            api_base: DEFAULT_API_BASE.to_string(),
+            edit_key: String::new(),
+            external_ip: String::new(),
+            external_port: 7777,
+            interval_secs: DEFAULT_INTERVAL_SECS,
+        }
+    }
+}
+
+fn parse_bool(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" | "yes" | "ja" => Some(true),
+        "false" | "off" | "0" | "no" | "nee" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse `key = value` config text onto the defaults. Unknown keys are
+/// ignored (forward compatible); malformed values fall back to the default.
+pub fn parse_config(text: &str) -> DirConfig {
+    let mut c = DirConfig::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            "directory" => { if let Some(b) = parse_bool(v) { c.directory = b; } }
+            "advertise" => { if let Some(b) = parse_bool(v) { c.advertise = b; } }
+            "directory_url" => { if !v.is_empty() { c.directory_url = v.to_string(); } }
+            "api_base" => { if !v.is_empty() { c.api_base = v.to_string(); } }
+            "edit_key" => { c.edit_key = v.to_string(); }
+            "external_ip" => { c.external_ip = v.trim_matches(|ch: char| ch == '"' || ch == '\'').to_string(); }
+            "external_port" => { if let Ok(p) = v.parse::<u16>() { c.external_port = p; } }
+            "interval_secs" => { if let Ok(s) = v.parse::<u64>() { c.interval_secs = s; } }
+            _ => {}
+        }
+    }
+    c
+}
+
+/// Render the config back to its file form (stable key order, header).
+pub fn render_config(c: &DirConfig) -> String {
+    let mut s = String::new();
+    s.push_str("# MONOPOLY 3D server configuration (key = value, # = comment)\n");
+    s.push_str(&format!("# public directory advertising - OFF by default, needs consent\n"));
+    s.push_str(&format!("advertise = {}\n", c.advertise));
+    s.push_str(&format!("directory = {}\n", c.directory));
+    s.push_str(&format!("directory_url = {}\n", c.directory_url));
+    s.push_str(&format!("api_base = {}\n", c.api_base));
+    s.push_str(&format!("edit_key = {}\n", c.edit_key));
+    s.push_str(&format!("external_ip = {}\n", c.external_ip));
+    s.push_str(&format!("external_port = {}\n", c.external_port));
+    s.push_str(&format!("interval_secs = {}\n", c.interval_secs));
+    s
+}
+
+pub fn load_config(path: &Path) -> DirConfig {
+    match std::fs::read_to_string(path) {
+        Ok(t) => parse_config(&t),
+        Err(_) => DirConfig::default(),
+    }
+}
+
+pub fn save_config(path: &Path, c: &DirConfig) -> std::io::Result<()> {
+    std::fs::write(path, render_config(c))
+}
+
+// ------------------------------------------------------- directory text
+
+/// Parse the shared list text into entries. Tolerant by design: comments
+/// (`//` or `#`), blank lines and anything that is not a clean `host:port`
+/// are dropped silently - the file is untrusted input and garbage in it
+/// must never break the lobby.
+pub fn parse_directory_text(text: &str) -> Vec<DirServer> {
+    let mut out: Vec<DirServer> = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with("//") || l.starts_with('#') {
+            continue;
+        }
+        let Some(idx) = l.rfind(':') else { continue };
+        let (host, port) = (&l[..idx], &l[idx + 1..]);
+        if host.is_empty() || host.len() > 253 {
+            continue;
+        }
+        // host: hostname chars, dots, dashes; or a bracketed IPv6 literal.
+        // A bare colon inside the host is only allowed inside brackets.
+        let host_ok = (host.starts_with('[') && host.ends_with(']') && host[1..host.len() - 1].chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.'))
+            || host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        if !host_ok {
+            continue;
+        }
+        let Ok(p) = port.parse::<u16>() else { continue };
+        if p == 0 {
+            // port 0 is not a server endpoint
+            continue;
+        }
+        let addr = format!("{}:{}", host, p);
+        if !out.iter().any(|d| d.addr == addr) {
+            out.push(DirServer { addr });
+        }
+    }
+    out.sort_by(|a, b| a.addr.cmp(&b.addr));
+    out
+}
+
+/// Render entries back to the shared file format (with a clean timestamp).
+pub fn render_directory(servers: &[DirServer], ts: u64) -> String {
+    let mut s = String::from("// MONOPOLY 3D public server directory\n");
+    s.push_str("// Format: host:port   (lines starting with // are comments)\n");
+    s.push_str(&format!("// Last cleaned: {}\n", ts));
+    for d in servers {
+        s.push_str(&d.addr);
+        s.push('\n');
+    }
+    s
+}
+
+/// The snippet id of a raw URL: last non-empty path segment, restricted to
+/// id-safe characters so it can never smuggle anything into the API call.
+pub fn extract_uuid(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/');
+    let last = url.rsplit('/').next()?;
+    if last.is_empty() || last.len() > 64 || !last.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    Some(last.to_string())
+}
+
+/// scheme://host of a URL (for the connection check probe).
+pub fn site_root_url(url: &str) -> Option<String> {
+    let i = url.find("://")?;
+    let scheme = &url[..i];
+    let rest = &url[i + 3..];
+    let host = rest.split('/').next()?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{}://{}", scheme, host))
+}
+
+// ------------------------------------------------- connection-check logic
+
+/// Outcome of fetching the shared list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RawFetch {
+    Ok(String),
+    NotFound,
+    Http(u16),
+    Net(String),
+}
+
+/// Outcome of probing the directory site itself (the connection check).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SiteCheck {
+    Reachable,
+    Unreachable(String),
+}
+
+/// What to do with the list this cycle.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DirAction {
+    /// Fetched fine: use the parsed list.
+    Fresh(Vec<DirServer>),
+    /// File is really gone (site reachable, snippet 404): fall back to the
+    /// cached copy if we have one.
+    RestoredFromCache(Vec<DirServer>),
+    /// File is really gone and no cache: start empty; advertising servers
+    /// re-seed it on write-back.
+    Reseeded,
+    /// Site or network unreachable: keep showing the cached copy, do NOT
+    /// run any recovery procedure (this is the user's connection-check rule).
+    StaleCache(Vec<DirServer>),
+    /// Nothing to show at all.
+    Unavailable(String),
+}
+
+/// Pure decision tree: raw fetch result + site probe + cache -> action.
+/// Kept separate from the IO so every branch is unit-testable.
+pub fn classify(raw: RawFetch, site: SiteCheck, cache: Option<Vec<DirServer>>) -> DirAction {
+    match raw {
+        RawFetch::Ok(text) => DirAction::Fresh(parse_directory_text(&text)),
+        RawFetch::NotFound => match site {
+            SiteCheck::Reachable => match cache {
+                Some(c) if !c.is_empty() => DirAction::RestoredFromCache(c),
+                _ => DirAction::Reseeded,
+            },
+            SiteCheck::Unreachable(e) => match cache {
+                Some(c) if !c.is_empty() => DirAction::StaleCache(c),
+                _ => DirAction::Unavailable(format!("list gone and site unreachable: {}", e)),
+            },
+        },
+        RawFetch::Http(code) => stale_or_unavail(cache, format!("directory HTTP {}", code)),
+        RawFetch::Net(e) => stale_or_unavail(cache, format!("directory unreachable: {}", e)),
+    }
+}
+
+fn stale_or_unavail(cache: Option<Vec<DirServer>>, why: String) -> DirAction {
+    match cache {
+        Some(c) if !c.is_empty() => DirAction::StaleCache(c),
+        // None OR an empty cache: nothing worth showing
+        _ => DirAction::Unavailable(why),
+    }
+}
+
+/// Human-readable status line for an action (shown in the client).
+pub fn action_status(a: &DirAction) -> String {
+    match a {
+        DirAction::Fresh(_) => "LIVE".to_string(),
+        DirAction::RestoredFromCache(_) => "SHARED LIST WAS DELETED - SHOWING CACHED COPY".to_string(),
+        DirAction::Reseeded => "SHARED LIST WAS DELETED - REBUILDING".to_string(),
+        DirAction::StaleCache(_) => "DIRECTORY UNREACHABLE - SHOWING CACHED COPY".to_string(),
+        DirAction::Unavailable(m) => m.to_uppercase(),
+    }
+}
+
+// ------------------------------------------------------------------ state
+
+/// The server's current view of the directory (shared with connections).
+#[derive(Clone, Debug, Default)]
+pub struct DirState {
+    /// Ping-verified live servers (includes self when external_ip is set).
+    pub servers: Vec<DirServer>,
+    /// Status line from the last cycle.
+    pub status: String,
+    /// Unix secs of the last successful fetch.
+    pub fetched_at: u64,
+    /// Whether this server considers itself listed.
+    pub self_listed: bool,
+}
+
+pub type DirShared = Arc<Mutex<DirState>>;
+pub type CfgShared = Arc<Mutex<DirConfig>>;
+
+fn now_ts() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// -------------------------------------------------------------------- IO
+
+fn http_get(url: &str) -> RawFetch {
+    let ua = user_agent();
+    match ureq::get(url).header("User-Agent", ua).call() {
+        Ok(r) => {
+            let code = r.status().as_u16();
+            if code != 200 {
+                // http_status_as_error is on by default, so a non-200 that
+                // still arrives as Ok is unusual - handle it anyway.
+                return if code == 404 { RawFetch::NotFound } else { RawFetch::Http(code) };
+            }
+            let mut body = r.into_body();
+            match body.read_to_string() {
+                Ok(s) => RawFetch::Ok(s),
+                Err(e) => RawFetch::Net(e.to_string()),
+            }
+        }
+        // ureq 3 turns 4xx/5xx into Error::StatusCode by default.
+        Err(ureq::Error::StatusCode(404)) => RawFetch::NotFound,
+        Err(ureq::Error::StatusCode(code)) => RawFetch::Http(code),
+        Err(e) => RawFetch::Net(e.to_string()),
+    }
+}
+
+pub fn fetch_raw(url: &str) -> RawFetch {
+    http_get(url)
+}
+
+/// The connection check: is the directory SITE itself reachable at all?
+/// Any HTTP answer (even 404/503) proves the site is up - that is exactly
+/// what distinguishes "file deleted" from "site down / our network down".
+/// Only transport-level failures (DNS, connect, TLS) count as unreachable.
+pub fn fetch_site_ok(root: &str) -> SiteCheck {
+    let ua = user_agent();
+    match ureq::get(root).header("User-Agent", ua).call() {
+        Ok(_) => SiteCheck::Reachable,
+        Err(ureq::Error::StatusCode(_)) => SiteCheck::Reachable,
+        Err(e) => SiteCheck::Unreachable(e.to_string()),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WriteResult {
+    Ok,
+    Backoff,
+    Err(String),
+}
+
+/// Write the cleaned list back through the directory API. Requires the
+/// edit key; the uuid comes from the raw URL.
+pub fn post_update(api_base: &str, uuid: &str, key: &str, content: &str) -> WriteResult {
+    let url = format!("{}/update", api_base.trim_end_matches('/'));
+    let body = serde_json::json!({ "uuid": uuid, "editKey": key, "content": content });
+    let ua = user_agent();
+    match ureq::post(&url)
+        .header("User-Agent", ua)
+        .header("Content-Type", "application/json")
+        .send(body.to_string())
+    {
+        Ok(_) => WriteResult::Ok,
+        Err(ureq::Error::StatusCode(429)) => WriteResult::Backoff,
+        Err(ureq::Error::StatusCode(code)) => WriteResult::Err(format!("HTTP {}", code)),
+        Err(e) => WriteResult::Err(e.to_string()),
+    }
+}
+
+/// Liveness ping: connect, speak a little protocol, any text answer means
+/// "this is a live Monopoly server". TCP-only liveness would let port
+/// scanners and wrong services into the list.
+pub async fn ping_server(addr: &str) -> bool {
+    let (host, port) = match parse_server_addr(addr) {
+        Some((h, p)) => (h, p.unwrap_or(7777)),
+        None => return false,
+    };
+    let url = format!("ws://{}:{}", host, port);
+    tokio::time::timeout(Duration::from_secs(6), async {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as W;
+        let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&url).await else {
+            return false;
+        };
+        let Ok(txt) = serde_json::to_string(&C2S::List) else {
+            return false;
+        };
+        if ws.send(W::Text(txt.into())).await.is_err() {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(Duration::from_secs(4), ws.next()).await,
+            Ok(Some(Ok(W::Text(_))))
+        )
+    }).await.unwrap_or(false)
+}
+
+// ------------------------------------------------------------- cache file
+
+fn cache_path_for(config_path: &Path) -> PathBuf {
+    let mut p = config_path.to_path_buf();
+    p.set_file_name("monopoly3d-dir-cache.txt");
+    p
+}
+
+fn read_cache(path: &Path) -> Option<Vec<DirServer>> {
+    std::fs::read_to_string(path).ok().map(|t| parse_directory_text(&t)).filter(|v| !v.is_empty())
+}
+
+// ----------------------------------------------------------------- cycles
+
+/// One directory cycle: fetch -> connection-check -> parse -> ping ->
+/// update shared state -> (if opted in) write back. `last_written` holds
+/// the address set of the last successful write (change detection ignores
+/// the timestamp line), `backoff` counts skipped cycles after a 429.
+pub async fn directory_cycle(
+    cfg: &DirConfig,
+    state: &DirShared,
+    cache_path: &Path,
+    last_written: &mut Option<Vec<String>>,
+    backoff: &mut u32,
+    last_write_ts: &mut u64,
+) {
+    let url = cfg.directory_url.clone();
+    let raw = {
+        let u = url.clone();
+        tokio::task::spawn_blocking(move || fetch_raw(&u))
+            .await
+            .unwrap_or(RawFetch::Net("fetch task failed".into()))
+    };
+
+    let cache = read_cache(cache_path);
+    // The connection check only runs when the fetch did not plainly
+    // succeed - and NEVER to decide "file deleted" without it.
+    let action = if matches!(raw, RawFetch::Ok(_)) {
+        classify(raw, SiteCheck::Reachable, cache)
+    } else {
+        let site = match site_root_url(&url) {
+            Some(root) => tokio::task::spawn_blocking(move || fetch_site_ok(&root))
+                .await
+                .unwrap_or(SiteCheck::Unreachable("probe task failed".into())),
+            None => SiteCheck::Unreachable("bad directory url".into()),
+        };
+        classify(raw, site, cache)
+    };
+
+    let now = now_ts();
+    let base: Vec<DirServer> = match &action {
+        DirAction::Fresh(v) | DirAction::RestoredFromCache(v) | DirAction::StaleCache(v) => v.clone(),
+        DirAction::Reseeded | DirAction::Unavailable(_) => Vec::new(),
+    };
+
+    // Persist the last known good list (pre-ping: ping results are
+    // momentary, the file content is not).
+    if !matches!(action, DirAction::Unavailable(_)) && !base.is_empty() {
+        let cp = cache_path.to_path_buf();
+        let txt = render_directory(&base, now);
+        let _ = tokio::task::spawn_blocking(move || std::fs::write(cp, txt)).await;
+    }
+
+    // Self entry: we know we are alive without pinging ourselves (a public
+    // IP behind NAT may not even hairpin back to this machine).
+    let self_addr = if cfg.external_ip.trim().is_empty() {
+        None
+    } else {
+        Some(format!("{}:{}", cfg.external_ip.trim(), cfg.external_port))
+    };
+
+    // Ping every OTHER entry concurrently; keep only the live ones.
+    let futures: Vec<_> = base
+        .iter()
+        .filter(|d| self_addr.as_deref() != Some(d.addr.as_str()))
+        .map(|d| {
+            let a = d.addr.clone();
+            async move {
+                let ok = ping_server(&a).await;
+                (a, ok)
+            }
+        })
+        .collect();
+    let pinged = futures_util::future::join_all(futures).await;
+    let mut entries: Vec<DirServer> = base
+        .into_iter()
+        .filter(|d| {
+            self_addr.as_deref() == Some(d.addr.as_str())
+                || pinged.iter().any(|(a, ok)| *a == d.addr && *ok)
+        })
+        .collect();
+    if let Some(a) = &self_addr {
+        if !entries.iter().any(|d| &d.addr == a) {
+            entries.push(DirServer { addr: a.clone() });
+        }
+    }
+
+    let status = action_status(&action);
+    {
+        let mut st = state.lock().await;
+        st.servers = entries.clone();
+        st.status = status;
+        st.fetched_at = now;
+        st.self_listed = self_addr.is_some();
+    }
+
+    // Write-back: only with explicit consent (advertise) AND an edit key.
+    if cfg.advertise && !cfg.edit_key.is_empty() && !entries.is_empty() {
+        if *backoff > 0 {
+            *backoff -= 1;
+        } else if *last_write_ts == 0 || now.saturating_sub(*last_write_ts) >= WRITE_COOLDOWN_SECS {
+            let addrs: Vec<String> = entries.iter().map(|d| d.addr.clone()).collect();
+            if last_written.as_ref() != Some(&addrs) {
+                let content = render_directory(&entries, now);
+                if let Some(uuid) = extract_uuid(&cfg.directory_url) {
+                    let (base, uuid, key, cont) = (
+                        cfg.api_base.clone(),
+                        uuid,
+                        cfg.edit_key.clone(),
+                        content,
+                    );
+                    let wr = tokio::task::spawn_blocking(move || post_update(&base, &uuid, &key, &cont))
+                        .await
+                        .unwrap_or(WriteResult::Err("write task failed".into()));
+                    match wr {
+                        WriteResult::Ok => {
+                            *last_written = Some(addrs);
+                            *last_write_ts = now;
+                            eprintln!("[dir] shared list updated ({} servers)", entries.len());
+                        }
+                        WriteResult::Backoff => {
+                            *backoff = BACKOFF_CYCLES;
+                            eprintln!("[dir] rate limited - skipping {} cycles", BACKOFF_CYCLES);
+                        }
+                        WriteResult::Err(e) => eprintln!("[dir] write failed: {}", e),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The background agent: one cycle at startup (after a short delay so the
+/// server finishes booting first), then every `interval_secs`. Config is
+/// re-read every cycle so the loopback SERVER menu can flip advertising
+/// without a restart.
+pub async fn directory_agent(cfg: CfgShared, state: DirShared, config_path: PathBuf) {
+    let cache_path = cache_path_for(&config_path);
+    let mut last_written: Option<Vec<String>> = None;
+    let mut backoff = 0u32;
+    let mut last_write_ts = 0u64;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    loop {
+        let c = cfg.lock().await.clone();
+        if c.directory {
+            directory_cycle(&c, &state, &cache_path, &mut last_written, &mut backoff, &mut last_write_ts).await;
+        }
+        let interval = c.interval_secs.max(30);
+        tokio::time::sleep(Duration::from_secs(interval)).await;
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> DirServer {
+        DirServer { addr: s.to_string() }
+    }
+
+    #[test]
+    fn parse_tolerates_comments_and_junk() {
+        let text = "// comment\n# hash comment\n\n  \ngood.example:7777\nbad\nalso bad:port\n1.2.3.4:7777\ndup.example:7777\ndup.example:7777\nhost with spaces:1\n[::1]:7777\nx:99999\ny:0\nz:-1\n";
+        let got = parse_directory_text(text);
+        let addrs: Vec<&str> = got.iter().map(|s| s.addr.as_str()).collect();
+        // dup.example appears twice in the input but dedup keeps one copy;
+        // y:0 is rejected (port 0), x:99999 and z:-1 fail the u16 parse
+        assert_eq!(addrs, vec!["1.2.3.4:7777", "[::1]:7777", "dup.example:7777", "good.example:7777"]);
+    }
+
+    #[test]
+    fn parse_sorts_and_dedups() {
+        let got = parse_directory_text("b.example:1\na.example:2\nb.example:1\n");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].addr, "a.example:2");
+        assert_eq!(got[1].addr, "b.example:1");
+    }
+
+    #[test]
+    fn render_roundtrips() {
+        let entries = vec![d("a.example:7777"), d("b.example:1")];
+        let text = render_directory(&entries, 12345);
+        assert_eq!(parse_directory_text(&text), entries);
+        assert!(text.contains("// Last cleaned: 12345"));
+    }
+
+    #[test]
+    fn classify_fresh() {
+        let a = classify(RawFetch::Ok("x.example:1".into()), SiteCheck::Reachable, None);
+        assert_eq!(a, DirAction::Fresh(vec![d("x.example:1")]));
+    }
+
+    #[test]
+    fn classify_deleted_with_cache() {
+        let cache = Some(vec![d("old.example:1")]);
+        let a = classify(RawFetch::NotFound, SiteCheck::Reachable, cache.clone());
+        assert_eq!(a, DirAction::RestoredFromCache(cache.clone().unwrap()));
+        // no cache -> reseed
+        let a = classify(RawFetch::NotFound, SiteCheck::Reachable, None);
+        assert_eq!(a, DirAction::Reseeded);
+    }
+
+    #[test]
+    fn classify_site_down_never_triggers_recovery() {
+        // the user's connection-check rule: site unreachable => stale cache,
+        // NEVER "deleted" handling even though the fetch failed
+        let cache = Some(vec![d("old.example:1")]);
+        let a = classify(RawFetch::Net("dns boom".into()), SiteCheck::Unreachable("boom".into()), cache);
+        assert_eq!(a, DirAction::StaleCache(vec![d("old.example:1")]));
+        let a = classify(RawFetch::Http(503), SiteCheck::Unreachable("boom".into()), None);
+        // the message is stored lowercase; action_status() uppercases for display
+        assert_eq!(a, DirAction::Unavailable("directory HTTP 503".to_string()));
+        assert_eq!(action_status(&a), "DIRECTORY HTTP 503");
+    }
+
+    #[test]
+    fn classify_status_strings() {
+        assert_eq!(action_status(&DirAction::Fresh(vec![])), "LIVE");
+        assert!(action_status(&DirAction::Reseeded).contains("DELETED"));
+        assert!(action_status(&DirAction::StaleCache(vec![])).contains("UNREACHABLE"));
+    }
+
+    #[test]
+    fn config_parse_and_render() {
+        let text = "# comment\nadvertise = true\ndirectory_url = http://x/raw/abc\nexternal_port = 80\nunknown_key = 5\n";
+        let c = parse_config(text);
+        assert!(c.advertise);
+        assert!(c.directory); // default kept
+        assert_eq!(c.directory_url, "http://x/raw/abc");
+        assert_eq!(c.external_port, 80);
+        let round = parse_config(&render_config(&c));
+        assert_eq!(round.advertise, c.advertise);
+        assert_eq!(round.directory_url, c.directory_url);
+        assert_eq!(round.external_port, c.external_port);
+    }
+
+    #[test]
+    fn uuid_and_site_extraction() {
+        assert_eq!(extract_uuid("https://plainraw.com/raw/b3c49b5a1e97"), Some("b3c49b5a1e97".into()));
+        assert_eq!(extract_uuid("https://plainraw.com/raw/b3c49b5a1e97/"), Some("b3c49b5a1e97".into()));
+        assert_eq!(extract_uuid("https://plainraw.com/raw/.."), None);
+        assert_eq!(extract_uuid("https://plainraw.com/raw/has space"), None);
+        assert_eq!(site_root_url("https://plainraw.com/raw/b3c49b5a1e97"), Some("https://plainraw.com".into()));
+        assert_eq!(site_root_url("http://127.0.0.1:8080/raw/x"), Some("http://127.0.0.1:8080".into()));
+    }
+}

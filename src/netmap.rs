@@ -5,7 +5,7 @@
 //! these, so wire semantics can never drift between the two shells.
 
 use crate::game::{Game, Rules};
-use crate::protocol::{sanitize_game, sanitize_name, C2S, GameInfo, S2C};
+use crate::protocol::{sanitize_game, sanitize_name, C2S, DirServer, GameInfo, S2C};
 
 /// Parse what the user typed into the address field. Accepts
 /// "1.2.3.4", "example.com", "ws://example.com", "http://host:8080/path",
@@ -87,6 +87,12 @@ pub enum NetCmd {
     /// Shoutbox message; `name` is only used while browsing (seated players
     /// chat under their authoritative seat name).
     Say { msg: String, name: String },
+    /// Ask the connected server for the PUBLIC SERVERS directory.
+    Directory,
+    /// Loopback-only: ask the server for its directory/host status.
+    ServerInfo,
+    /// Loopback-only: turn public-directory advertising on/off.
+    SetAdvertise(bool),
     Ping,
     Disconnect,
 }
@@ -99,6 +105,10 @@ pub enum NetEvent {
     Welcome { room: String, seat: usize, token: String, host: bool },
     Lobby { seats: Vec<Option<String>>, ready: Vec<bool>, started: bool, host: usize, max_players: usize, rules: Rules },
     Rooms(Vec<GameInfo>),
+    /// The PUBLIC SERVERS directory: live servers + status line.
+    Directory(Vec<DirServer>, String),
+    /// This server's directory/host status (loopback connections only).
+    ServerInfo { advertising: bool, external: String, status: String, has_key: bool },
     /// A shoutbox message from the server.
     Chat(String, String),
     /// An incoming trade offer addressed to this seat.
@@ -180,6 +190,9 @@ pub fn cmd_to_c2s(cmd: NetCmd) -> Option<C2S> {
             name: if name.trim().is_empty() { None } else { Some(name) },
             msg,
         },
+        NetCmd::Directory => C2S::Directory,
+        NetCmd::ServerInfo => C2S::ServerInfo,
+        NetCmd::SetAdvertise(on) => C2S::SetAdvertise { on },
         NetCmd::Ping => C2S::Ping,
         NetCmd::Disconnect => return None,
     })
@@ -191,6 +204,8 @@ pub fn s2c_to_event(s2c: S2C) -> Option<NetEvent> {
         S2C::Welcome { room, seat, token, host } => NetEvent::Welcome { room, seat, token, host },
         S2C::Lobby { seats, ready, started, host, max_players, rules } => NetEvent::Lobby { seats, ready, started, host, max_players, rules },
         S2C::Rooms { games } => NetEvent::Rooms(games),
+        S2C::Directory { servers, status } => NetEvent::Directory(servers, status),
+        S2C::ServerInfo { advertising, external, status, has_key } => NetEvent::ServerInfo { advertising, external, status, has_key },
         S2C::Chat { name, msg } => NetEvent::Chat(name, msg),
         S2C::TradeOffer { from, give, get, cash_out, cash_in } => NetEvent::TradeOffer { from, give, get, cash_out, cash_in },
         S2C::TradeResult { ok, m, from } => NetEvent::TradeResult { ok, m, from },
