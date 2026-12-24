@@ -138,6 +138,7 @@ fn net_shots(prefix: &str) {
             connecting: false,
             connected: true,
             games: &games,
+            rules: Rules::default(),
             hover: ui::NetHit::Game(0),
         };
         ui::draw_net_menu(&mut fb, W, H, &view, 0.35);

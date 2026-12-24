@@ -171,7 +171,7 @@ pub enum NetPopupAction { Join, Later }
 
 /// Which element of the network menu the mouse is over / clicked.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum NetHit { None, Field(usize), Connect, Host, Join, Back, Game(usize) }
+pub enum NetHit { None, Field(usize), Connect, Host, Join, Back, Game(usize), Rules }
 
 /// Shared layout so drawing and mouse picking never disagree.
 pub mod layout {
@@ -1580,6 +1580,9 @@ pub struct NetMenuView<'a> {
     pub connecting: bool,
     pub connected: bool,
     pub games: &'a [GameInfo],
+    /// House rules the host will use (the settings menu's RULES button
+    /// edits exactly this; hosting sends it to the server).
+    pub rules: Rules,
     pub hover: NetHit,
 }
 
@@ -1591,6 +1594,7 @@ pub struct NetRects {
     pub host: (i64, i64, i64, i64),
     pub join: (i64, i64, i64, i64),
     pub back: (i64, i64, i64, i64),
+    pub rules: (i64, i64, i64, i64),
 }
 
 pub fn net_menu_rects(w: usize, h: usize) -> NetRects {
@@ -1600,7 +1604,9 @@ pub fn net_menu_rects(w: usize, h: usize) -> NetRects {
     let y = (h as i64 - ch) / 2 - 10;
     let mut rows = [(0i64, 0i64, 0i64, 0i64); 4];
     for (i, row) in rows.iter_mut().enumerate() {
-        *row = (x + 30, y + 288 + i as i64 * 42, 640, 36);
+        // slightly compressed (32px rows, 38px step) to free a band for the
+        // house-rules summary line above the button row
+        *row = (x + 30, y + 282 + i as i64 * 38, 640, 32);
     }
     NetRects {
         card: (x, y, cw, ch),
@@ -1615,6 +1621,8 @@ pub fn net_menu_rects(w: usize, h: usize) -> NetRects {
         host: (x + 192, y + 462, 220, 50),
         join: (x + 424, y + 462, 166, 50),
         back: (x + 602, y + 462, 68, 50),
+        // top-right corner: the title is centred, so this stays clear of it
+        rules: (x + cw - 170, y + 34, 140, 40),
     }
 }
 
@@ -1634,6 +1642,8 @@ pub fn net_menu_hit(mx: i64, my: i64, w: usize, h: usize) -> NetHit {
     if nr(mx, my, x, y, rw, rh) { return NetHit::Join; }
     let (x, y, rw, rh) = r.back;
     if nr(mx, my, x, y, rw, rh) { return NetHit::Back; }
+    let (x, y, rw, rh) = r.rules;
+    if nr(mx, my, x, y, rw, rh) { return NetHit::Rules; }
     NetHit::None
 }
 
@@ -1723,6 +1733,12 @@ pub fn draw_net_menu(fb: &mut [u32], w: usize, h: usize, v: &NetMenuView, t: f32
         text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.rows[1].1 + 6, msg, 1, rgb(120, 134, 160));
     }
 
+    // house-rules summary: what hosting will use right now (the RULES
+    // button up top edits it; the server stores it per hosted game)
+    text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 442,
+        &rules_summary(&v.rules), 1, rgb(150, 175, 210));
+    btn(fb, w, h, r.rules, "RULES", false, false, v.hover == NetHit::Rules, t);
+
     let conn_dis = v.connecting;
     btn(fb, w, h, r.connect, "CONNECT", conn_dis, false, v.hover == NetHit::Connect, t);
     let disabled = v.connecting || !v.connected;
@@ -1796,8 +1812,10 @@ pub fn panel_btn_layout(host: bool, started: bool, net_active: bool,
     } else if host {
         v.push((NetPanelAction::Restart, bx, by, bw, bh, true));
     }
-    if !started {
-        // HOUSE RULES: between CLOSE and DISC on the bottom row
+    if !started && host {
+        // HOUSE RULES: between CLOSE and DISC on the bottom row.
+        // Host-only: the server treats the room's rules as the host's
+        // per-game setting (anti-cheat); joiners see them read-only.
         v.push((NetPanelAction::Rules, x + 215, y + 456, 170, 42, true));
     }
     v.push((NetPanelAction::Close, x + 40, y + 456, 170, 42, true));

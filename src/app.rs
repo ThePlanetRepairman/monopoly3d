@@ -892,6 +892,10 @@ pub fn net_host_game(app: &mut App) {
         // the room should open with the player count chosen in the menu,
         // not the server default of 2 (messages stay in send order)
         c.send(NetCmd::Players(app.count));
+        // ...and with the house rules the host picked via the settings
+        // menu's RULES button: the server stores them per hosted game and
+        // broadcasts them to everyone who joins (host-only afterwards)
+        c.send(NetCmd::SetRules(app.rules.clone()));
     }
 }
 
@@ -1667,6 +1671,20 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     }
                 }
             } else if nsc == NetScreen::Menu {
+                if app.rules_menu {
+                    // the house-rules modal sits on top of the network menu:
+                    // only its rows / DONE answer; clicks and typing must
+                    // never reach the fields and buttons underneath
+                    inp.chars.clear();
+                    if mouse_clicked {
+                        let ih = mpos.map(|(mx, my)| ui::ig::hit(mx, my, &rules_menu_hitctx(&app, false))).unwrap_or(IHit::None);
+                        match ih {
+                            IHit::RulesRow(i) => toggle_rules(app, i),
+                            IHit::RulesDone => { app.rules_menu = false; }
+                            _ => {}
+                        }
+                    }
+                } else {
                 // ---- network menu: text fields + buttons ----
                 let nh = mpos.map(|(mx, my)| ui::net_menu_hit(mx, my, W, H)).unwrap_or(ui::NetHit::None);
                 if mouse_clicked {
@@ -1684,6 +1702,11 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                                 app.net.status_err = false;
                                 net_send(app, NetCmd::JoinGame { game, name });
                             }
+                        }
+                        ui::NetHit::Rules => {
+                            // house rules for the game about to be hosted -
+                            // the same modal as the local start menu's RULES
+                            app.rules_menu = true;
                         }
                         ui::NetHit::Back => {
                             app.net.screen = NetScreen::Off;
@@ -1735,6 +1758,7 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     // no field focused: drop stale characters so they never
                     // land in a field later
                     inp.chars.clear();
+                }
                 }
             } else if nsc == NetScreen::Panel {
                 // ---- lobby panel over the menu ----
@@ -2384,6 +2408,7 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         connecting: app.net.connecting,
                         connected: app.net.connected,
                         games: &app.net.games,
+                        rules: rules_menu_rules(app),
                         hover: nh,
                     };
                     ui::draw_net_menu(fb, W, H, &view, app.time);

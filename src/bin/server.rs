@@ -901,8 +901,10 @@ async fn handle_message(
 
         C2S::SetRules { rules } => {
             let mut rooms = rooms.lock().await;
-            // any seated player may adjust the room's rules before the start
-            let (code, _seat) = match (&conn.room, conn.seat) {
+            // the HOST owns the room's rules (their per-game setting); any
+            // change is broadcast to every client and enforced by the server
+            // once the game starts - anti-cheat: no seat may rewrite them
+            let (code, seat) = match (&conn.room, conn.seat) {
                 (Some(c), Some(s)) => (c.clone(), s),
                 _ => { send(S2C::Err { m: "join a room first".into() }); return; }
             };
@@ -910,6 +912,10 @@ async fn handle_message(
                 None => { send(S2C::Err { m: "room gone".into() }); return; }
                 Some(r) => r,
             };
+            if room.host_seat != seat {
+                send(S2C::Err { m: "only the host may change the rules".into() });
+                return;
+            }
             if room.started {
                 send(S2C::Err { m: "game already running - rules are fixed".into() });
                 return;
