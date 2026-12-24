@@ -124,8 +124,8 @@ fn net_shots(prefix: &str) {
         render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
         ui::draw_setup(&mut fb, W, H, 4, &kinds, 0, Language::default(), ui::Hit::None, 0.35, false);
         let games = [
-            GameInfo { name: "Friday Night".into(), players: 2, max_players: 4, host: Some("ANNA".into()), started: false },
-            GameInfo { name: "Office Rivalry".into(), players: 1, max_players: 2, host: Some("KO".into()), started: true },
+            GameInfo { name: "Friday Night".into(), players: 2, max_players: 4, host: Some("ANNA".into()), started: false, rules: Rules::default() },
+            GameInfo { name: "Office Rivalry".into(), players: 1, max_players: 2, host: Some("KO".into()), started: true, rules: Rules::default() },
         ];
         let view = ui::NetMenuView {
             addr: "192.168.1.50",

@@ -94,6 +94,11 @@ pub struct GameInfo {
     pub max_players: usize,
     pub host: Option<String>,
     pub started: bool,
+    /// House rules in force for the room, so joiners can see them in the
+    /// game list BEFORE joining (the lobby panel repeats them). #[serde
+    /// (default)] keeps the field optional on the wire for old clients.
+    #[serde(default)]
+    pub rules: Rules,
 }
 
 /// Server -> Client.

@@ -725,6 +725,9 @@ async fn handle_message(
                     max_players: r.max_players,
                     host: r.seats.get(r.host_seat).and_then(|s| s.name.clone()),
                     started: r.started,
+                    // joiners see the room's house rules in the list before
+                    // they commit to joining
+                    rules: r.rules.clone(),
                 })
                 .collect();
             send(S2C::Rooms { games });

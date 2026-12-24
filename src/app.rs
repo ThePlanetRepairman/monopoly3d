@@ -998,8 +998,12 @@ pub fn net_event(app: &mut App, ev: NetEvent) {
             n.connecting = false;
             n.games = games;
             // the first list after connecting doubles as the "you are in"
-            // confirmation; later refreshes keep whatever status is shown
-            if n.screen == NetScreen::Menu && (n.status_err || n.connecting || n.status.starts_with("CONNECTING")) {
+            // confirmation; later refreshes keep the count in sync too, so
+            // the status never lies about how many games are up
+            if n.screen == NetScreen::Menu
+                && (n.status_err || n.connecting || n.status.starts_with("CONNECTING")
+                    || n.status.starts_with("CONNECTED"))
+            {
                 n.status = format!("CONNECTED - {} GAME(S) ONLINE - CLICK HOST GAME OR PICK ONE", n.games.len());
                 n.status_err = false;
             }

@@ -982,6 +982,20 @@ pub fn rules_summary(r: &Rules) -> String {
         })
 }
 
+/// Compact one-line rules summary for the game list rows (shorter than
+/// rules_summary so a full summary fits inside a 640px row).
+pub fn rules_compact(r: &Rules) -> String {
+    format!("AUCTIONS {} | GO BONUS {} | HOUSING {} | FREE PARKING {}",
+        if r.auctions { "ON" } else { "OFF" },
+        if r.go_landing_bonus { "ON" } else { "OFF" },
+        if r.unlimited_housing { "UNLIMITED" } else { "BANK LIMIT" },
+        match r.free_parking {
+            FreeParkingRule::Official => "NOTHING",
+            FreeParkingRule::TaxPot => "TAX POT",
+            FreeParkingRule::BankBonus => "BANK $200",
+        })
+}
+
 /// Modal house-rules menu: three toggles + DONE. Drawn over whatever
 /// opened it (the start menu in local play, the lobby panel in net play).
 pub fn draw_rules_menu(fb: &mut [u32], w: usize, h: usize, rules: &Rules, ihit: IHit, t: f32) {
@@ -1604,9 +1618,10 @@ pub fn net_menu_rects(w: usize, h: usize) -> NetRects {
     let y = (h as i64 - ch) / 2 - 10;
     let mut rows = [(0i64, 0i64, 0i64, 0i64); 4];
     for (i, row) in rows.iter_mut().enumerate() {
-        // slightly compressed (32px rows, 38px step) to free a band for the
-        // house-rules summary line above the button row
-        *row = (x + 30, y + 282 + i as i64 * 38, 640, 32);
+        // two-line rows (36px tall, 41px step): game name + join state on
+        // the first line, the room's house rules on the second, so joiners
+        // see the rules before they commit. Fits 4 rows above the summary.
+        *row = (x + 30, y + 272 + i as i64 * 41, 640, 36);
     }
     NetRects {
         card: (x, y, cw, ch),
@@ -1713,13 +1728,17 @@ pub fn draw_net_menu(fb: &mut [u32], w: usize, h: usize, v: &NetMenuView, t: f32
                 gloss_rect(fb, w, h, rx, ry, rw, rh, 8, top, bot, brd);
                 let ncol = if g.started { rgb(140, 148, 166) } else { rgb(235, 240, 250) };
                 let nm: String = g.name.chars().take(16).collect();
-                text_shadow(fb, w, h, rx + 12, ry + (rh - 14) / 2, &nm, 2, ncol);
+                text_shadow(fb, w, h, rx + 12, ry + 3, &nm, 2, ncol);
                 let host: String = g.host.as_deref().unwrap_or("?").chars().take(9).collect();
                 let info = format!("{}/{}   HOST: {}", g.players, g.max_players, host.to_uppercase());
-                text_shadow(fb, w, h, rx + rw - 330, ry + (rh - 7) / 2, &info, 1, rgb(150, 165, 195));
+                text_shadow(fb, w, h, rx + rw - 330, ry + 7, &info, 1, rgb(150, 165, 195));
                 let st = if g.started { "IN GAME" } else { "CLICK TO JOIN" };
                 let stc = if g.started { rgb(130, 138, 158) } else if hov { GOLD } else { rgb(140, 220, 160) };
-                text_shadow(fb, w, h, rx + rw - 130, ry + (rh - 7) / 2, st, 1, stc);
+                text_shadow(fb, w, h, rx + rw - 130, ry + 7, st, 1, stc);
+                // second line: the room's house rules, always visible so a
+                // joiner knows what they're walking into before joining
+                let rc = if g.started { rgb(110, 118, 136) } else { rgb(150, 175, 210) };
+                text_shadow(fb, w, h, rx + 12, ry + 22, &rules_compact(&g.rules), 1, rc);
             }
             None => {}
         }
