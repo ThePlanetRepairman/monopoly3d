@@ -346,6 +346,103 @@ pub fn fetch_raw(url: &str) -> RawFetch {
     http_get(url)
 }
 
+/// Fetch the shared list through PlainRaw's JSON API as a fallback. The edit
+/// key is sent whenever configured (see the note inside): a *private* snippet
+/// 404s on the keyless call even though its `/raw/` URL is public. Returns the
+/// snippet `content` field verbatim - exactly the shared-list text the raw URL
+/// serves.
+pub fn fetch_via_api(api_base: &str, uuid: &str, edit_key: &str) -> RawFetch {
+    let Some(uuid) = extract_uuid(uuid) else { return RawFetch::Net("bad snippet id".into()) };
+    // The edit key is OPTIONAL but not merely accepted-when-present: PlainRaw's
+    // `/api/snippet` returns 404 for a *private* snippet when no key is sent,
+    // even though the public `/raw/<uuid>` URL serves it to anyone. So we always
+    // send the configured key (this server's own snippet key) - that is what
+    // makes the fallback see the content. An empty key just means a public
+    // snippet, which the keyless call also handles.
+    let mut url = format!("{}/snippet?uuid={}&editKey={}", api_base.trim_end_matches('/'), uuid, edit_key.trim());
+    let ua = user_agent();
+    match ureq::get(&url).header("User-Agent", ua).call() {
+        Ok(r) => match r.into_body().read_to_string() {
+            Ok(body) => serde_json::from_str::<SnippetJson>(&body)
+                .map(|s| RawFetch::Ok(s.content))
+                .unwrap_or(RawFetch::Net("api answer was not valid JSON".into())),
+            Err(e) => RawFetch::Net(e.to_string()),
+        },
+        Err(ureq::Error::StatusCode(404)) => RawFetch::NotFound,
+        Err(ureq::Error::StatusCode(code)) => RawFetch::Http(code),
+        Err(e) => RawFetch::Net(e.to_string()),
+    }
+}
+
+/// The `content` field of a `/api/snippet` answer (plus timestamps we ignore).
+#[derive(serde::Deserialize)]
+struct SnippetJson {
+    content: String,
+}
+
+/// Pure decision: given the raw fetch result and the (optional) API fallback
+/// result, which one do we believe? Keeps the flaky-endpoint policy unit-testable
+/// without any network access.
+///   * raw Ok(_)          -> raw wins (authoritative when it works)
+///   * raw NotFound       -> if the API also says NotFound, it is a real deletion;
+///                           if the API answers Ok, the raw 404 was a fluke -> use API
+///   * raw Http(4xx)      -> a definitive HTTP answer from the raw endpoint;
+///                           trust it (no fallback - e.g. a 403/429 is real)
+///   * raw Http(5xx)/Net  -> use the API answer whenever it is definitive
+///                           (Ok/NotFound/Http); only a transport-level API
+///                           failure (Net) leaves the raw failure standing so
+///                           the site-check + stale-cache path runs as before
+pub fn merge_fetch(raw: RawFetch, api: Option<RawFetch>) -> RawFetch {
+    match (&raw, api) {
+        (RawFetch::Ok(_), _) => raw,
+        (RawFetch::NotFound, Some(a)) => match a {
+            // API confirms deletion -> keep NotFound; API has content -> fluke
+            RawFetch::NotFound => raw,
+            other => other,
+        },
+        (RawFetch::Http(code), _) if *code < 500 => raw,
+        (_, Some(a @ RawFetch::Ok(_))) => a,
+        (_, Some(a @ RawFetch::NotFound)) => a,
+        // API gave nothing definitive -> keep the raw failure for the site-check
+        (_, _) => raw,
+    }
+}
+
+/// Raw URL first; on a non-definitive raw result, fall back to the JSON API
+/// and merge the two answers. Both network calls run in spawn_blocking so the
+/// async runtime is never stalled.
+pub async fn fetch_with_fallback(cfg: &DirConfig) -> RawFetch {
+    let url = cfg.directory_url.clone();
+    let raw = {
+        let u = url.clone();
+        tokio::task::spawn_blocking(move || fetch_raw(&u))
+            .await
+            .unwrap_or(RawFetch::Net("fetch task failed".into()))
+    };
+    // Only fall back when the raw answer is not a clean success. A raw 200 is
+    // authoritative; everything else gets a second opinion from the API.
+    let api = if matches!(raw, RawFetch::Ok(_)) {
+        None
+    } else {
+        let (base, uuid, key) = (cfg.api_base.clone(), url.clone(), cfg.edit_key.clone());
+        tokio::task::spawn_blocking(move || {
+            let uuid = extract_uuid(&uuid).unwrap_or_default();
+            fetch_via_api(&base, &uuid, &key)
+        })
+        .await
+        .ok()
+    };
+    if let Some(a) = &api {
+        match a {
+            RawFetch::Net(e) => eprintln!("[dir] api fallback failed: {}", e),
+            RawFetch::Http(code) => eprintln!("[dir] api fallback answered HTTP {}", code),
+            RawFetch::NotFound => eprintln!("[dir] api fallback: snippet not found (404)"),
+            RawFetch::Ok(_) => eprintln!("[dir] api fallback recovered the list (raw endpoint failed)"),
+        }
+    }
+    merge_fetch(raw, api)
+}
+
 /// The connection check: is the directory SITE itself reachable at all?
 /// Any HTTP answer (even 404/503) proves the site is up - that is exactly
 /// what distinguishes "file deleted" from "site down / our network down".
@@ -581,12 +678,12 @@ pub async fn directory_cycle(
     last_write_ts: &mut u64,
 ) {
     let url = cfg.directory_url.clone();
-    let raw = {
-        let u = url.clone();
-        tokio::task::spawn_blocking(move || fetch_raw(&u))
-            .await
-            .unwrap_or(RawFetch::Net("fetch task failed".into()))
-    };
+    // The raw URL is the primary source. PlainRaw's raw endpoint has been
+    // observed to flap 500<->200 on the same snippet, while its JSON API
+    // (`/api/snippet`) stays up - so a failed raw fetch falls back to the
+    // API before we declare the list unreachable. A 404 from BOTH is a real
+    // deletion; a 500 from both is an outage (stale cache, no recovery).
+    let raw = fetch_with_fallback(cfg).await;
     // observability: a failing fetch is otherwise silent (clients only see
     // the status line); one line per failed cycle is cheap and answers
     // "why is the list stale?" without guessing
@@ -788,6 +885,34 @@ mod tests {
         // the message is stored lowercase; action_status() uppercases for display
         assert_eq!(a, DirAction::Unavailable("directory HTTP 503".to_string()));
         assert_eq!(action_status(&a), "DIRECTORY HTTP 503");
+    }
+
+    /// The flaky-raw-endpoint policy: the JSON API fallback rescues a raw
+    /// 5xx/Net failure, but a raw success always wins and a raw 404 is only
+    /// believed when the API agrees it is a real deletion.
+    #[test]
+    fn merge_fetch_fallback_policy() {
+        let ok = RawFetch::Ok("a.example:1\n".into());
+        // raw success is authoritative - the API result is ignored
+        assert_eq!(merge_fetch(ok.clone(), Some(RawFetch::Http(500))), ok);
+        // raw 500 + API recovered -> use the API content
+        assert_eq!(merge_fetch(RawFetch::Http(500), Some(ok.clone())), ok);
+        // raw net failure + API recovered -> use the API content
+        assert_eq!(merge_fetch(RawFetch::Net("boom".into()), Some(ok.clone())), ok);
+        // raw 500 + API also down -> keep the raw failure (site-check path)
+        assert_eq!(merge_fetch(RawFetch::Http(500), Some(RawFetch::Http(500))), RawFetch::Http(500));
+        // raw 500 + no API answer -> keep raw
+        assert_eq!(merge_fetch(RawFetch::Http(503), None), RawFetch::Http(503));
+        // raw 404 + API has content -> the 404 was a fluke, use the content
+        assert_eq!(merge_fetch(RawFetch::NotFound, Some(ok.clone())), ok);
+        // raw 404 + API also 404 -> real deletion, keep NotFound
+        assert_eq!(merge_fetch(RawFetch::NotFound, Some(RawFetch::NotFound)), RawFetch::NotFound);
+        // raw 404 + API still failing (5xx): neither endpoint has content, so
+        // we surface the API's server-error status (the site-check then decides
+        // cache-vs-reseed exactly as it would for any 5xx).
+        assert_eq!(merge_fetch(RawFetch::NotFound, Some(RawFetch::Http(500))), RawFetch::Http(500));
+        // raw 500 (server error) is only rescued by a definitive API answer
+        assert_eq!(merge_fetch(RawFetch::Http(500), Some(RawFetch::Http(500))), RawFetch::Http(500));
     }
 
     #[test]
