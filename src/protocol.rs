@@ -91,6 +91,11 @@ pub enum C2S {
     /// Loopback-only admin: turn public-directory advertising on/off. The
     /// server persists the choice. Rejected for remote addresses.
     SetAdvertise { on: bool },
+    /// Loopback-only admin: set the external (internet-facing) address that
+    /// gets advertised. `port` travels as text so the server produces the
+    /// single validation error message; an empty `ip` clears the stored
+    /// address. Rejected for remote addresses.
+    SetExternal { ip: String, port: String },
     /// Shoutbox message. Seated players chat under their seat name (the
     /// client-supplied `name` is ignored for them - no spoofing). Browsers
     /// must supply a name; no name, no chat.
@@ -134,8 +139,22 @@ pub enum S2C {
     /// status line ("LIVE", "STALE - using cache", "DIRECTORY UNREACHABLE",
     /// ...). `servers` is ping-verified; `status` explains the state.
     Directory { servers: Vec<DirServer>, status: String },
-    /// Answer to C2S::ServerInfo (loopback connections only).
-    ServerInfo { advertising: bool, external: String, status: String, has_key: bool },
+    /// Answer to C2S::ServerInfo (loopback connections only). The external
+    /// address is split into ip/port so the SERVER menu can edit both; `lan_ip`
+    /// is this machine's address on the local network, shown as the hint for
+    /// the router port-forwarding instructions. #[serde(default)] keeps the
+    /// fields optional on the wire so mixed versions degrade gracefully.
+    ServerInfo {
+        advertising: bool,
+        #[serde(default)]
+        external_ip: String,
+        #[serde(default)]
+        external_port: u16,
+        #[serde(default)]
+        lan_ip: String,
+        status: String,
+        has_key: bool,
+    },
     /// A shoutbox message from another player.
     Chat { name: String, msg: String },
     /// An incoming trade offer, unicast to the target seat only.

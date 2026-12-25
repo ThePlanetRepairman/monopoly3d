@@ -96,10 +96,11 @@ async fn directory_lists_live_servers_and_drops_dead_ones() {
         .expect("timeout waiting for ServerInfo")
         .expect("server closed the connection");
     match info {
-        S2C::ServerInfo { advertising, has_key, external, .. } => {
+        S2C::ServerInfo { advertising, has_key, external_ip, external_port, .. } => {
             assert!(!advertising, "advertising must default to OFF (consent)");
             assert!(!has_key, "no edit key configured in this test");
-            assert_eq!(external, "not set - run --setup");
+            assert_eq!(external_ip, "", "external address must start unset");
+            assert!(external_port >= 1, "port must default to a usable number");
         }
         other => {
             let _ = other; // S2C has no Debug; just report the mismatch
@@ -136,4 +137,115 @@ async fn directory_lists_live_servers_and_drops_dead_ones() {
 
     let _ = std::fs::remove_file(&cfg_path);
     let _ = std::fs::remove_file(std::env::temp_dir().join(format!("monopoly3d-dir-cache.txt")));
+}
+
+/// SERVER-overlay admin round trip (v0.8.1): the info reply carries the
+/// split address fields + LAN hint, SetExternal validates and persists,
+/// SetAdvertise persists the toggle. The test server binds 127.0.0.1 and
+/// the config has directory=false, so nothing here touches the network.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_menu_admin_roundtrip() {
+    // 47000+ stays clear of the 45000+ directory test above (same pid ->
+    // same offset base) and of e2e.rs's 20000-39999 band
+    let port = 47000 + (std::process::id() % 1000);
+    let cfg_path = std::env::temp_dir().join(format!("monopoly3d_srvmenu_e2e_{}.conf", std::process::id()));
+    std::fs::write(&cfg_path, "directory = false\nadvertise = false\n").unwrap();
+    let _server = ServerGuard(std::process::Command::new(env!("CARGO_BIN_EXE_monopoly3d-server"))
+        .args(["--bind", &format!("127.0.0.1:{}", port), "--config", cfg_path.to_str().unwrap()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create("/tmp/srv_srvmenu_e2e.log").unwrap())
+        .spawn()
+        .unwrap());
+
+    let url = format!("ws://127.0.0.1:{}", port);
+    let (mut ws, _) = loop {
+        match connect_async(&url).await {
+            Ok(x) => break x,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+
+    // 1) info: the external address starts unset, the LAN hint is populated
+    ws.send(text(&C2S::ServerInfo)).await.unwrap();
+    let info = tokio::time::timeout(Duration::from_secs(5), read_s2c(&mut ws)).await
+        .expect("timeout waiting for ServerInfo")
+        .expect("server closed the connection");
+    match info {
+        S2C::ServerInfo { advertising, external_ip, lan_ip, has_key, .. } => {
+            assert!(!advertising);
+            assert_eq!(external_ip, "", "external address must start unset");
+            assert!(!lan_ip.is_empty(), "LAN hint must be present");
+            assert!(!has_key);
+        }
+        other => { let _ = other; panic!("expected ServerInfo"); }
+    }
+
+    // 2) a valid SetExternal is persisted and echoed back in the reply
+    ws.send(text(&C2S::SetExternal { ip: "203.0.113.7".into(), port: "7777".into() })).await.unwrap();
+    let info = tokio::time::timeout(Duration::from_secs(5), read_s2c(&mut ws)).await
+        .expect("timeout waiting for ServerInfo after SetExternal")
+        .expect("server closed the connection");
+    match info {
+        S2C::ServerInfo { external_ip, external_port, .. } => {
+            assert_eq!(external_ip, "203.0.113.7");
+            assert_eq!(external_port, 7777);
+        }
+        other => { let _ = other; panic!("expected ServerInfo"); }
+    }
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("203.0.113.7"), "config not persisted: {}", saved);
+
+    // 3) a garbage address is rejected with a validation error
+    ws.send(text(&C2S::SetExternal { ip: "bad ip;rm -rf".into(), port: "7777".into() })).await.unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(5), read_s2c(&mut ws)).await
+        .expect("timeout waiting for rejection")
+        .expect("server closed the connection");
+    match ev {
+        S2C::Err { m } => assert!(m.contains("EXTERNAL IP"), "wrong error: {}", m),
+        other => { let _ = other; panic!("expected Err for bad ip"); }
+    }
+
+    // 4) port 0 is rejected (it is not an endpoint)
+    ws.send(text(&C2S::SetExternal { ip: "203.0.113.7".into(), port: "0".into() })).await.unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(5), read_s2c(&mut ws)).await
+        .expect("timeout waiting for rejection")
+        .expect("server closed the connection");
+    match ev {
+        S2C::Err { m } => assert!(m.contains("PORT"), "wrong error: {}", m),
+        other => { let _ = other; panic!("expected Err for port 0"); }
+    }
+
+    // 5) an empty ip clears the stored address
+    ws.send(text(&C2S::SetExternal { ip: String::new(), port: "7777".into() })).await.unwrap();
+    let info = tokio::time::timeout(Duration::from_secs(5), read_s2c(&mut ws)).await
+        .expect("timeout waiting for ServerInfo after clear")
+        .expect("server closed the connection");
+    match info {
+        S2C::ServerInfo { external_ip, .. } => assert_eq!(external_ip, ""),
+        other => { let _ = other; panic!("expected ServerInfo"); }
+    }
+
+    // 6) SetAdvertise ON flips the answer AND the config file
+    ws.send(text(&C2S::SetAdvertise { on: true })).await.unwrap();
+    let info = tokio::time::timeout(Duration::from_secs(5), read_s2c(&mut ws)).await
+        .expect("timeout waiting for ServerInfo after SetAdvertise")
+        .expect("server closed the connection");
+    match info {
+        S2C::ServerInfo { advertising, .. } => assert!(advertising),
+        other => { let _ = other; panic!("expected ServerInfo"); }
+    }
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("advertise = true"), "advertise not persisted: {}", saved);
+
+    // 7) ...and back OFF again
+    ws.send(text(&C2S::SetAdvertise { on: false })).await.unwrap();
+    let info = tokio::time::timeout(Duration::from_secs(5), read_s2c(&mut ws)).await
+        .expect("timeout waiting for ServerInfo after SetAdvertise(false)")
+        .expect("server closed the connection");
+    match info {
+        S2C::ServerInfo { advertising, .. } => assert!(!advertising),
+        other => { let _ = other; panic!("expected ServerInfo"); }
+    }
+
+    let _ = std::fs::remove_file(&cfg_path);
 }

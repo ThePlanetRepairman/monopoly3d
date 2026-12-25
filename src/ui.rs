@@ -2252,80 +2252,189 @@ pub fn draw_dir_menu(fb: &mut [u32], w: usize, h: usize, servers: &[DirServer], 
 // key is configured. The server only ever answers these messages from
 // localhost, and the button is only drawn for loopback connections.
 
-/// Hit results for the server-settings overlay.
+/// Hit results for the server-settings overlay. The publish confirmation
+/// is modal: while it is up, only ConfirmYes / ConfirmNo / None answer.
 #[derive(PartialEq)]
-pub enum SrvHit { None, Toggle, Close }
+pub enum SrvHit { None, Field(usize), Save, Toggle, ConfirmYes, ConfirmNo, Close }
+
+/// Everything the SERVER overlay renders, pre-built by the app so the draw
+/// function needs no borrow of the whole app state.
+pub struct SrvView {
+    pub has_info: bool,
+    pub advertising: bool,
+    pub external_ip: String,
+    pub external_port: u16,
+    pub lan_ip: String,
+    pub status: String,
+    pub has_key: bool,
+    /// the editable field contents (client-side buffers)
+    pub ip_field: String,
+    pub port_field: String,
+    pub focus: Option<usize>,
+    /// server rejection / validation error, shown INSIDE the overlay
+    pub err: String,
+    pub confirm: bool,
+}
 
 pub struct SrvRects {
     pub card: (i64, i64, i64, i64),
+    pub ip_field: (i64, i64, i64, i64),
+    pub port_field: (i64, i64, i64, i64),
+    pub save: (i64, i64, i64, i64),
     pub toggle: (i64, i64, i64, i64),
     pub close: (i64, i64, i64, i64),
+    pub confirm_card: (i64, i64, i64, i64),
+    pub confirm_ok: (i64, i64, i64, i64),
+    pub confirm_cancel: (i64, i64, i64, i64),
 }
 
 pub fn srv_menu_rects(w: usize, h: usize) -> SrvRects {
-    let cw = 600;
-    let ch = 430;
+    let cw = 660;
+    let ch = 600;
     let x = (w as i64 - cw) / 2;
     let y = (h as i64 - ch) / 2;
+    let kw = 480;
+    let kh = 260;
+    let kx = (w as i64 - kw) / 2;
+    let ky = (h as i64 - kh) / 2;
     SrvRects {
         card: (x, y, cw, ch),
-        toggle: (x + 30, y + 340, 280, 48),
-        close: (x + 340, y + 340, 230, 48),
+        ip_field: (x + 40, y + 170, 330, 42),
+        port_field: (x + 400, y + 170, 90, 42),
+        save: (x + 510, y + 170, 110, 42),
+        toggle: (x + 40, y + 520, 300, 48),
+        close: (x + 380, y + 520, 240, 48),
+        confirm_card: (kx, ky, kw, kh),
+        confirm_ok: (kx + 40, ky + 190, 230, 48),
+        confirm_cancel: (kx + 290, ky + 190, 150, 48),
     }
 }
 
-pub fn srv_menu_hit(mx: i64, my: i64, w: usize, h: usize) -> SrvHit {
+pub fn srv_menu_hit(mx: i64, my: i64, w: usize, h: usize, confirm: bool) -> SrvHit {
     let r = srv_menu_rects(w, h);
-    let (x, y, rw, rh) = r.toggle;
-    if nr(mx, my, x, y, rw, rh) { return SrvHit::Toggle; }
-    let (x, y, rw, rh) = r.close;
-    if nr(mx, my, x, y, rw, rh) { return SrvHit::Close; }
+    if confirm {
+        // the publish confirmation is modal: nothing behind it answers
+        if nr(mx, my, r.confirm_ok.0, r.confirm_ok.1, r.confirm_ok.2, r.confirm_ok.3) { return SrvHit::ConfirmYes; }
+        if nr(mx, my, r.confirm_cancel.0, r.confirm_cancel.1, r.confirm_cancel.2, r.confirm_cancel.3) { return SrvHit::ConfirmNo; }
+        return SrvHit::None;
+    }
+    if nr(mx, my, r.ip_field.0, r.ip_field.1, r.ip_field.2, r.ip_field.3) { return SrvHit::Field(0); }
+    if nr(mx, my, r.port_field.0, r.port_field.1, r.port_field.2, r.port_field.3) { return SrvHit::Field(1); }
+    if nr(mx, my, r.save.0, r.save.1, r.save.2, r.save.3) { return SrvHit::Save; }
+    if nr(mx, my, r.toggle.0, r.toggle.1, r.toggle.2, r.toggle.3) { return SrvHit::Toggle; }
+    if nr(mx, my, r.close.0, r.close.1, r.close.2, r.close.3) { return SrvHit::Close; }
     SrvHit::None
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn draw_srv_menu(fb: &mut [u32], w: usize, h: usize, has_info: bool, advertising: bool,
-                     external: &str, status: &str, has_key: bool, hov: SrvHit, t: f32) {
+pub fn draw_srv_menu(fb: &mut [u32], w: usize, h: usize, v: &SrvView, hov: SrvHit, t: f32) {
     dim_screen(fb, w, h, 4, rgb(6, 9, 18));
     let r = srv_menu_rects(w, h);
     menu_card(fb, w, h, r.card.0, r.card.1, r.card.2, r.card.3, "SERVER", 3);
-    text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 66,
+    let cx = r.card.0 + r.card.2 / 2;
+    text_center_shadow(fb, w, h, cx, r.card.1 + 64,
         "HOST-MACHINE SETTINGS - ONLY AVAILABLE VIA LOCALHOST", 1, rgb(150, 165, 200));
-    if !has_info {
-        text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 180,
+    if !v.has_info {
+        text_center_shadow(fb, w, h, cx, r.card.1 + 180,
             "WAITING FOR SERVER INFO...", 2, rgb(150, 165, 200));
+        if !v.err.is_empty() {
+            let e: String = v.err.chars().take(64).collect();
+            text_center_shadow(fb, w, h, cx, r.card.1 + 470, &e, 1, rgb(250, 140, 120));
+        }
         btn(fb, w, h, r.toggle, "TURN ADVERTISING ON", true, false, false, t);
         btn(fb, w, h, r.close, "CLOSE", false, false, hov == SrvHit::Close, t);
         return;
     }
     let lx = r.card.0 + 40;
     let vx = r.card.0 + 260;
-    let ly = r.card.1 + 104;
-    // advertising state
+    // this machine's LAN address - the target of the port-forward hint
+    let lan = if v.lan_ip.is_empty() || v.lan_ip == "unknown" {
+        "YOUR PC'S LAN IP".to_string()
+    } else {
+        v.lan_ip.clone()
+    };
+    text_shadow(fb, w, h, lx, r.card.1 + 92, "THIS MACHINE ON YOUR NETWORK:", 1, rgb(150, 170, 205));
+    text_shadow(fb, w, h, lx + 250, r.card.1 + 92, &lan, 1, rgb(235, 240, 250));
+    // external address: editable fields + SAVE
+    text_shadow(fb, w, h, lx, r.card.1 + 122,
+        "EXTERNAL ADDRESS - WHAT PLAYERS ON THE INTERNET WILL SEE", 1, rgb(150, 170, 205));
+    draw_field(fb, w, h, r.ip_field, "YOUR EXTERNAL (INTERNET) IP", &v.ip_field,
+        "e.g. 84.22.12.7", v.focus == Some(0), hov == SrvHit::Field(0), t);
+    draw_field(fb, w, h, r.port_field, "PORT", &v.port_field,
+        "7777", v.focus == Some(1), hov == SrvHit::Field(1), t);
+    btn(fb, w, h, r.save, "SAVE", false, false, hov == SrvHit::Save, t);
+    // the noob-host port-forwarding explainer, condensed
+    let p = if v.external_port >= 1 { v.external_port } else { 7777 };
+    let y0 = r.card.1 + 244;
+    text_shadow(fb, w, h, lx, y0, "TO LET PLAYERS FROM THE INTERNET REACH THIS SERVER:", 1, rgb(190, 205, 230));
+    let l1 = format!("1. IN YOUR ROUTER: FORWARD TCP PORT {} TO {}:{}", p, lan, p);
+    text_shadow(fb, w, h, lx, y0 + 22, &l1, 1, rgb(150, 165, 195));
+    text_shadow(fb, w, h, lx, y0 + 40,
+        "   ('PORT FORWARDING' / 'VIRTUAL SERVER' / 'NAT' IN THE ROUTER'S",
+        1, rgb(150, 165, 195));
+    text_shadow(fb, w, h, lx, y0 + 56,
+        "   MANUAL; GIVE THIS PC A FIXED LOCAL IP FIRST)", 1, rgb(150, 165, 195));
+    text_shadow(fb, w, h, lx, y0 + 78,
+        "2. SAVE THE EXTERNAL IP ABOVE, THEN SWITCH ADVERTISING ON.", 1, rgb(150, 165, 195));
+    // status rows
+    let ly = r.card.1 + 352;
     text_shadow(fb, w, h, lx, ly, "ADVERTISING", 1, rgb(150, 170, 205));
-    text_shadow(fb, w, h, vx, ly - 2, if advertising { "ON" } else { "OFF" }, 2,
-        if advertising { rgb(140, 220, 160) } else { rgb(150, 158, 176) });
-    // external address
-    text_shadow(fb, w, h, lx, ly + 40, "EXTERNAL ADDRESS", 1, rgb(150, 170, 205));
-    let ext = if external.is_empty() { "NOT SET" } else { external };
-    text_shadow(fb, w, h, vx, ly + 38, ext, 2, rgb(235, 240, 250));
-    // directory status (long: render at scale 1, truncated)
-    text_shadow(fb, w, h, lx, ly + 80, "DIRECTORY", 1, rgb(150, 170, 205));
-    let st: String = status.chars().take(44).collect();
-    text_shadow(fb, w, h, vx, ly + 80, &st, 1, rgb(190, 205, 230));
-    // edit key presence
-    text_shadow(fb, w, h, lx, ly + 120, "EDIT KEY", 1, rgb(150, 170, 205));
-    text_shadow(fb, w, h, vx, ly + 118, if has_key { "SET" } else { "MISSING" }, 2,
-        if has_key { rgb(140, 220, 160) } else { rgb(250, 150, 130) });
+    text_shadow(fb, w, h, vx, ly - 2, if v.advertising { "ON" } else { "OFF" }, 2,
+        if v.advertising { rgb(140, 220, 160) } else { rgb(150, 158, 176) });
+    text_shadow(fb, w, h, lx, ly + 34, "DIRECTORY", 1, rgb(150, 170, 205));
+    let st: String = v.status.chars().take(44).collect();
+    text_shadow(fb, w, h, vx, ly + 34, &st, 1, rgb(190, 205, 230));
+    text_shadow(fb, w, h, lx, ly + 64, "EDIT KEY", 1, rgb(150, 170, 205));
+    text_shadow(fb, w, h, vx, ly + 62, if v.has_key { "SET" } else { "MISSING" }, 2,
+        if v.has_key { rgb(140, 220, 160) } else { rgb(250, 150, 130) });
     // warning: advertising without a key can never add us to the list
-    if advertising && !has_key {
-        text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 268,
+    if v.advertising && !v.has_key {
+        text_center_shadow(fb, w, h, cx, r.card.1 + 446,
             "NO EDIT KEY: THIS SERVER CANNOT BE ADDED TO THE SHARED LIST", 1, rgb(250, 170, 120));
-        text_center_shadow(fb, w, h, r.card.0 + r.card.2 / 2, r.card.1 + 288,
-            "ASK THE PROJECT MAINTAINER FOR ONE - SEE THE README", 1, rgb(150, 165, 195));
+        text_center_shadow(fb, w, h, cx, r.card.1 + 462,
+            "RUN THE SERVER WITH --SETUP TO STORE ONE - SEE THE README", 1, rgb(150, 165, 195));
+    }
+    // server rejection / validation error, inside the overlay where it
+    // cannot be missed (the status line behind it is dimmed)
+    if !v.err.is_empty() {
+        let e: String = v.err.chars().take(66).collect();
+        text_center_shadow(fb, w, h, cx, r.card.1 + 490, &e, 1, rgb(250, 140, 120));
     }
     btn(fb, w, h, r.toggle,
-        if advertising { "TURN ADVERTISING OFF" } else { "TURN ADVERTISING ON" },
-        false, advertising, hov == SrvHit::Toggle, t);
+        if v.advertising { "TURN ADVERTISING OFF" } else { "TURN ADVERTISING ON" },
+        false, v.advertising, hov == SrvHit::Toggle, t);
     btn(fb, w, h, r.close, "CLOSE", false, false, hov == SrvHit::Close, t);
+    // the publish confirmation sits on top of everything
+    if v.confirm {
+        draw_srv_confirm(fb, w, h, v, hov, t);
+    }
+}
+
+/// "Are you sure? Click OK to advertise your server to the world." - the
+/// consent dialog shown before anything is published to the shared list.
+fn draw_srv_confirm(fb: &mut [u32], w: usize, h: usize, v: &SrvView, hov: SrvHit, t: f32) {
+    dim_screen(fb, w, h, 6, rgb(3, 5, 10));
+    let r = srv_menu_rects(w, h);
+    let c = r.confirm_card;
+    menu_card(fb, w, h, c.0, c.1, c.2, c.3, "ARE YOU SURE?", 3);
+    let cx = c.0 + c.2 / 2;
+    text_center_shadow(fb, w, h, cx, c.1 + 84,
+        "CLICK OK TO ADVERTISE YOUR SERVER TO THE WORLD.", 1, rgb(235, 240, 250));
+    if !v.external_ip.is_empty() {
+        let p = if v.external_port >= 1 { v.external_port } else { 7777 };
+        let l = format!("YOUR EXTERNAL ADDRESS: {}:{}", v.external_ip, p);
+        text_center_shadow(fb, w, h, cx, c.1 + 112, &l, 1, rgb(150, 170, 205));
+        text_center_shadow(fb, w, h, cx, c.1 + 130,
+            "WILL BE PUBLISHED IN THE SHARED SERVER LIST.", 1, rgb(150, 170, 205));
+    } else {
+        text_center_shadow(fb, w, h, cx, c.1 + 112,
+            "NO EXTERNAL ADDRESS IS SET - NOTHING WILL BE", 1, rgb(150, 170, 205));
+        text_center_shadow(fb, w, h, cx, c.1 + 130,
+            "PUBLISHED UNTIL YOU SAVE ONE FIRST.", 1, rgb(150, 170, 205));
+    }
+    if !v.has_key {
+        text_center_shadow(fb, w, h, cx, c.1 + 158,
+            "WARNING: WITHOUT AN EDIT KEY YOU CANNOT BE ADDED", 1, rgb(250, 170, 120));
+    }
+    btn(fb, w, h, r.confirm_ok, "OK - ADVERTISE IT", false, true, hov == SrvHit::ConfirmYes, t);
+    btn(fb, w, h, r.confirm_cancel, "CANCEL", false, false, hov == SrvHit::ConfirmNo, t);
 }

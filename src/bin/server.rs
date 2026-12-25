@@ -482,8 +482,11 @@ async fn conn_session(stream: TcpStream, rooms: Rooms, browses: Browses, hub: Hu
 
         let text = match msg {
             Ok(WsMsg::Text(t)) if t.len() <= MAX_MSG => t,
-            Ok(other) => { eprintln!("[{}] ignored frame: {:?}", addr, std::mem::discriminant(&other)); break; }
+            // Close BEFORE the catch-all: a client hanging up is normal, not
+            // an "ignored frame" worth logging (the old arm order logged
+            // every disconnect as a mysterious Discriminant(4)).
             Ok(WsMsg::Close(_)) => break,
+            Ok(other) => { eprintln!("[{}] ignored frame: {:?}", addr, std::mem::discriminant(&other)); break; }
             Err(e) => {
                 // A client that vanishes (crash, closing the window, network
                 // drop) is normal - never treat it as a server problem.
@@ -1332,14 +1335,16 @@ async fn handle_message(
             send(S2C::Directory { servers: st.servers.clone(), status: st.status.clone() });
         }
         C2S::ServerInfo => {
-            if !addr.ip().is_loopback() {
+            if !peer_is_loopback(*addr) {
+                eprintln!("[{}] rejected SERVER SETTINGS (non-loopback peer)", addr);
                 send(S2C::Err { m: "SERVER settings are host-machine only (connect from localhost)".into() });
                 return;
             }
             send_server_info(hub, send).await;
         }
         C2S::SetAdvertise { on } => {
-            if !addr.ip().is_loopback() {
+            if !peer_is_loopback(*addr) {
+                eprintln!("[{}] rejected SET ADVERTISE (non-loopback peer)", addr);
                 send(S2C::Err { m: "SERVER settings are host-machine only (connect from localhost)".into() });
                 return;
             }
@@ -1351,6 +1356,41 @@ async fn handle_message(
                 }
             }
             eprintln!("[{}] advertising set to {} via loopback menu", addr, on);
+            send_server_info(hub, send).await;
+        }
+        C2S::SetExternal { ip, port } => {
+            if !peer_is_loopback(*addr) {
+                eprintln!("[{}] rejected SET EXTERNAL (non-loopback peer)", addr);
+                send(S2C::Err { m: "SERVER settings are host-machine only (connect from localhost)".into() });
+                return;
+            }
+            // validation lives server-side so there is exactly one error
+            // message per bad input, no matter which client sent it
+            let ip = ip.trim().to_string();
+            let ip_ok = ip.is_empty() // empty clears the stored address
+                || (ip.chars().count() <= 64
+                    && ip.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_'));
+            if !ip_ok {
+                send(S2C::Err { m: "EXTERNAL IP: LETTERS, DIGITS, DOTS, DASHES ONLY (MAX 64)".into() });
+                return;
+            }
+            let port_n: u16 = match port.trim().parse() {
+                Ok(p) if p >= 1 => p,
+                _ => {
+                    send(S2C::Err { m: "EXTERNAL PORT MUST BE A NUMBER BETWEEN 1 AND 65535".into() });
+                    return;
+                }
+            };
+            {
+                let mut cfg = hub.cfg.lock().await;
+                cfg.external_ip = ip.clone();
+                cfg.external_port = port_n;
+                if let Err(e) = save_config(&hub.config_path, &cfg) {
+                    eprintln!("[srv] could not persist external={}: {}", ip, e);
+                }
+            }
+            eprintln!("[{}] external address set to {} via loopback menu", addr,
+                if ip.is_empty() { "CLEARED".to_string() } else { format!("{}:{}", ip, port_n) });
             send_server_info(hub, send).await;
         }
 
@@ -1365,17 +1405,53 @@ async fn handle_message(
 async fn send_server_info(hub: &HubShared, send: impl Fn(S2C)) {
     let cfg = hub.cfg.lock().await;
     let st = hub.state.lock().await;
-    let external = if cfg.external_ip.trim().is_empty() {
-        "not set - run --setup".to_string()
-    } else {
-        format!("{}:{}", cfg.external_ip.trim(), cfg.external_port)
-    };
     send(S2C::ServerInfo {
         advertising: cfg.advertise,
-        external,
+        external_ip: cfg.external_ip.trim().to_string(),
+        external_port: cfg.external_port,
+        lan_ip: local_lan_ip(),
         status: if st.status.is_empty() { "WAITING FOR FIRST DIRECTORY CYCLE".to_string() } else { st.status.clone() },
         has_key: !cfg.edit_key.is_empty(),
     });
+}
+
+/// True when a peer connection comes from the host machine itself.
+///
+/// A dual-stack listener ([::]) reports IPv4 clients as IPv4-mapped IPv6
+/// (`::ffff:127.0.0.1`), and `IpAddr::is_loopback` does NOT consider those
+/// loopback - it only accepts `::1`. Without unwrapping the mapped form,
+/// every IPv4 localhost client got rejected from the SERVER menu ("connect
+/// from localhost") even though it IS the host machine. A remote peer can
+/// never complete a TCP handshake with a `::ffff:127.0.0.1` source (the
+/// SYN-ACK would route to the sender's own loopback), so treating the
+/// mapped form as loopback is safe.
+fn peer_is_loopback(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        IpAddr::V4(v4) => v4.is_loopback(),
+    }
+}
+
+/// This machine's address on the local network, for the router
+/// port-forwarding hint in the SERVER menu. A UDP "connect" sends no
+/// packets - the kernel only picks the source address of the default
+/// route. "unknown" when the machine has no usable network.
+fn local_lan_ip() -> String {
+    if let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if s.connect("8.8.8.8:80").is_ok() {
+            if let Ok(a) = s.local_addr() {
+                return a.ip().to_string();
+            }
+        }
+    }
+    if let Ok(s) = std::net::UdpSocket::bind("[::]:0") {
+        if s.connect("[2001:4860:4860::8888]:80").is_ok() {
+            if let Ok(a) = s.local_addr() {
+                return a.ip().to_string();
+            }
+        }
+    }
+    "unknown".to_string()
 }
 
 // ---------- AI driver ----------
@@ -1754,4 +1830,37 @@ fn run_setup(config_path: &Path) {
         if cfg.external_ip.is_empty() { "unset".to_string() } else { format!("{}:{}", cfg.external_ip, cfg.external_port) },
         if cfg.edit_key.is_empty() { "none".to_string() } else { "set".to_string() });
     println!("  Restart the server to apply. Done - have fun hosting!");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    /// The production bug: a dual-stack [::] listener reports IPv4 clients
+    /// as IPv4-mapped IPv6 (::ffff:127.0.0.1), which std's is_loopback
+    /// does NOT accept - localhost clients over IPv4 were rejected from
+    /// the SERVER menu. The e2e tests bind 127.0.0.1 directly, so they
+    /// never saw the mapped form; this unit test covers it.
+    #[test]
+    fn loopback_detection_handles_ipv4_mapped_v6() {
+        assert!(peer_is_loopback(sa("127.0.0.1:4000")), "plain v4 loopback");
+        assert!(peer_is_loopback(sa("[::1]:4000")), "plain v6 loopback");
+        assert!(peer_is_loopback(sa("[::ffff:127.0.0.1]:4000")), "IPv4-mapped loopback");
+        assert!(!peer_is_loopback(sa("192.168.1.50:4000")), "LAN peer is not host");
+        assert!(!peer_is_loopback(sa("[::ffff:192.168.1.50]:4000")), "mapped LAN peer");
+        assert!(!peer_is_loopback(sa("8.8.8.8:4000")), "internet peer");
+        assert!(!peer_is_loopback(sa("[2001:4860:4860::8888]:4000")), "internet v6 peer");
+    }
+
+    #[test]
+    fn lan_ip_hint_is_usable() {
+        let ip = local_lan_ip();
+        assert!(!ip.is_empty());
+        // either an address or the explicit fallback - never garbage
+        assert!(ip == "unknown" || ip.parse::<std::net::IpAddr>().is_ok());
+    }
 }

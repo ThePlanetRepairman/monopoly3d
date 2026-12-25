@@ -89,10 +89,21 @@ maintainer); without one a server can browse the list but cannot add
 itself to it.
 
 In-game (loopback connections only): the NETWORK menu grows a **SERVER**
-button showing advertising state, external address, directory status and
-key presence, with a single toggle for advertising. The server refuses
-these settings from anywhere but localhost, so strangers cannot flip your
-host config.
+button opening a host-settings overlay with:
+
+* a condensed **port-forwarding explainer** - which router port to map to
+  this machine's LAN IP and port (the LAN address is detected for you);
+* editable **external IP + port fields** with a SAVE button (the server
+  validates and persists them, and an empty IP clears the address);
+* the advertising toggle, with an unavoidable
+  **"ARE YOU SURE? CLICK OK TO ADVERTISE YOUR SERVER TO THE WORLD"**
+  confirmation before anything is published; switching off needs no
+  confirmation;
+* directory status and edit-key presence.
+
+The server refuses these settings from anywhere but localhost - including
+IPv4 localhost connections to the dual-stack listener - so strangers
+cannot flip your host config.
 
 Other switches: `--config <file>` (default `monopoly3d-server.conf`),
 `--advertise` / `--no-advertise` to override the stored choice.

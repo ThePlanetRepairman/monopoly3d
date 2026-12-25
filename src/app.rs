@@ -468,7 +468,11 @@ pub enum NetScreen { Off, Menu, Panel }
 #[derive(Clone, Default)]
 pub struct SrvInfoView {
     pub advertising: bool,
-    pub external: String,
+    /// stored external (internet-facing) address, split for editing
+    pub external_ip: String,
+    pub external_port: u16,
+    /// this machine's LAN address, shown as the port-forwarding hint
+    pub lan_ip: String,
     pub status: String,
     pub has_key: bool,
 }
@@ -539,6 +543,17 @@ pub struct NetState {
     pub dir_menu: bool,
     /// SERVER (host settings) overlay open? Loopback connections only.
     pub srv_menu: bool,
+    /// SERVER overlay: external-address fields being edited (filled from the
+    /// server's ServerInfo reply), the focused field (0=ip, 1=port), the
+    /// publish-confirmation dialog and an error line shown INSIDE the
+    /// overlay - the network status line behind it is dimmed and used to be
+    /// overwritten by room-list refreshes within a second (the "swiftly
+    /// appearing" error players could never read).
+    pub srv_ip: String,
+    pub srv_port: String,
+    pub srv_focus: Option<usize>,
+    pub srv_confirm: bool,
+    pub srv_err: String,
     pub last_list: f32,
     pub status: String,
     pub status_err: bool,
@@ -591,6 +606,11 @@ impl NetState {
             srv_info: None,
             dir_menu: false,
             srv_menu: false,
+            srv_ip: String::new(),
+            srv_port: String::new(),
+            srv_focus: None,
+            srv_confirm: false,
+            srv_err: String::new(),
             last_list: 0.0,
             status: "ENTER A SERVER ADDRESS TO PLAY ONLINE".into(),
             status_err: false,
@@ -998,9 +1018,40 @@ pub fn net_disconnect(app: &mut App) {
 /// refuses the admin messages from anywhere else anyway (belt and braces).
 fn addr_is_loopback(app: &App) -> bool {
     match parse_server_addr(&app.net.addr) {
-        Some((host, _)) => matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"),
+        Some((host, _)) => {
+            // case-insensitive: "LOCALHOST" typed by hand is still loopback
+            let h = host.to_ascii_lowercase();
+            matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+        }
         None => false,
     }
+}
+
+/// Input limits for the SERVER overlay's address fields: 0 = external IP
+/// (printable ASCII, no spaces - the server does the strict check),
+/// 1 = port (digits only).
+fn srv_field_limit(f: usize) -> usize {
+    match f {
+        0 => 64,
+        _ => 5,
+    }
+}
+
+fn srv_field_ok(f: usize, c: char) -> bool {
+    match f {
+        0 => c.is_ascii_graphic() && c != ' ',
+        _ => c.is_ascii_digit(),
+    }
+}
+
+/// Send the SERVER overlay's address fields to the server. The port travels
+/// as text so the server produces the single validation error; both the SAVE
+/// button and Enter in a field land here.
+fn srv_save_external(app: &mut App) {
+    let ip = app.net.srv_ip.trim().to_string();
+    let port = app.net.srv_port.trim().to_string();
+    app.net.srv_focus = None;
+    net_send(app, NetCmd::SetExternal { ip, port });
 }
 
 pub fn net_event(app: &mut App, ev: NetEvent) {
@@ -1034,18 +1085,26 @@ pub fn net_event(app: &mut App, ev: NetEvent) {
             n.dir_servers = servers;
             n.dir_status = status;
         }
-        NetEvent::ServerInfo { advertising, external, status, has_key } => {
-            n.srv_info = Some(SrvInfoView { advertising, external, status, has_key });
+        NetEvent::ServerInfo { advertising, external_ip, external_port, lan_ip, status, has_key } => {
+            // the reply is authoritative: refill the editable fields with
+            // what the server actually stored (also normalises typos)
+            n.srv_err.clear();
+            n.srv_ip = external_ip.clone();
+            n.srv_port = if external_port >= 1 { external_port.to_string() } else { String::new() };
+            n.srv_info = Some(SrvInfoView { advertising, external_ip, external_port, lan_ip, status, has_key });
         }
         NetEvent::Rooms(games) => {
             n.connected = true;
             n.connecting = false;
             n.games = games;
             // the first list after connecting doubles as the "you are in"
-            // confirmation; later refreshes keep the count in sync too, so
-            // the status never lies about how many games are up
+            // confirmation; later refreshes keep the count in sync too.
+            // A red error is NEVER overwritten by a refresh: it stays until
+            // the player acts on it (the old code replaced it within a
+            // second, so error messages seemed to appear and vanish).
             if n.screen == NetScreen::Menu
-                && (n.status_err || n.connecting || n.status.starts_with("CONNECTING")
+                && !n.status_err
+                && (n.connecting || n.status.starts_with("CONNECTING")
                     || n.status.starts_with("CONNECTED"))
             {
                 n.status = format!("CONNECTED - {} GAME(S) ONLINE - CLICK HOST GAME OR PICK ONE", n.games.len());
@@ -1166,6 +1225,11 @@ pub fn net_event(app: &mut App, ev: NetEvent) {
         NetEvent::Err(m) => {
             n.status_err = true;
             n.status = format!("SERVER: {}", m);
+            if n.srv_menu {
+                // keep the reason visible INSIDE the SERVER overlay too -
+                // the status line behind it is dimmed and easy to miss
+                n.srv_err = m.clone();
+            }
             if let Some(g) = app.game.as_mut() { g.log(format!("SERVER: {}", m)); }
             // a rejected offer must not leave the client stuck "waiting"
             if app.trade.await_resp {
@@ -1723,10 +1787,47 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     // the directory / server overlays sit on top of the
                     // network menu: clicks and typing must never reach the
                     // fields and buttons underneath
-                    inp.chars.clear();
                     if inp.pressed_key(Key::Escape) {
                         app.net.dir_menu = false;
                         app.net.srv_menu = false;
+                        app.net.srv_focus = None;
+                        app.net.srv_confirm = false;
+                    }
+                    // typing goes into the SERVER overlay's address fields
+                    // when one is focused; everywhere else chars are dropped
+                    if app.net.srv_menu && !app.net.srv_confirm {
+                        if let Some(f) = app.net.srv_focus {
+                            // Ctrl+V: same latch as the network menu fields
+                            let ctrl = inp.held_key(Key::Ctrl) || inp.pressed_key(Key::Ctrl);
+                            if ctrl && inp.pressed_key(Key::V) {
+                                if let Some(txt) = paste.take() {
+                                    let field = if f == 0 { &mut app.net.srv_ip } else { &mut app.net.srv_port };
+                                    field.clear();
+                                    for c in txt.chars() {
+                                        if srv_field_ok(f, c) && field.chars().count() < srv_field_limit(f) {
+                                            field.push(c);
+                                        }
+                                    }
+                                }
+                            }
+                            let chars: Vec<char> = std::mem::take(&mut inp.chars);
+                            let field = if f == 0 { &mut app.net.srv_ip } else { &mut app.net.srv_port };
+                            for c in chars {
+                                if srv_field_ok(f, c) && field.chars().count() < srv_field_limit(f) {
+                                    field.push(c);
+                                }
+                            }
+                            if inp.pressed.as_slice().contains(&Key::Backspace) {
+                                field.pop();
+                            }
+                            if inp.pressed_key(Key::Enter) {
+                                srv_save_external(app);
+                            }
+                        } else {
+                            inp.chars.clear();
+                        }
+                    } else {
+                        inp.chars.clear();
                     }
                     if app.net.dir_menu {
                         let dh = mpos.map(|(mx, my)| ui::dir_menu_hit(mx, my, W, H)).unwrap_or(ui::DirHit::None);
@@ -1750,15 +1851,36 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         }
                     }
                     if app.net.srv_menu {
-                        let sh = mpos.map(|(mx, my)| ui::srv_menu_hit(mx, my, W, H)).unwrap_or(ui::SrvHit::None);
+                        // while the publish confirmation is up it is modal:
+                        // only OK / CANCEL answer, never what is behind it
+                        let sh = mpos.map(|(mx, my)| ui::srv_menu_hit(mx, my, W, H, app.net.srv_confirm))
+                            .unwrap_or(ui::SrvHit::None);
                         if mouse_clicked {
                             match sh {
+                                ui::SrvHit::Field(i) => app.net.srv_focus = Some(i),
+                                ui::SrvHit::Save => srv_save_external(app),
                                 ui::SrvHit::Toggle => {
                                     let cur = app.net.srv_info.as_ref().map(|i| i.advertising).unwrap_or(false);
-                                    net_send(app, NetCmd::SetAdvertise(!cur));
+                                    if cur {
+                                        // switching OFF is always safe - do it at once
+                                        net_send(app, NetCmd::SetAdvertise(false));
+                                    } else {
+                                        // switching ON publishes to the world:
+                                        // confirm first ("are you sure?")
+                                        app.net.srv_confirm = true;
+                                    }
                                 }
-                                ui::SrvHit::Close => app.net.srv_menu = false,
-                                ui::SrvHit::None => {}
+                                ui::SrvHit::ConfirmYes => {
+                                    app.net.srv_confirm = false;
+                                    net_send(app, NetCmd::SetAdvertise(true));
+                                }
+                                ui::SrvHit::ConfirmNo => app.net.srv_confirm = false,
+                                ui::SrvHit::Close => {
+                                    app.net.srv_menu = false;
+                                    app.net.srv_focus = None;
+                                    app.net.srv_confirm = false;
+                                }
+                                ui::SrvHit::None => app.net.srv_focus = None,
                             }
                         }
                     }
@@ -1809,9 +1931,23 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         }
                         ui::NetHit::Server => {
                             // host-machine settings: loopback connections only
-                            if app.net.connected && addr_is_loopback(app) {
-                                app.net.srv_menu = true;
-                                net_send(app, NetCmd::ServerInfo);
+                            if app.net.connected {
+                                if addr_is_loopback(app) {
+                                    // fresh overlay state; the address fields
+                                    // are filled by the ServerInfo reply
+                                    app.net.srv_ip.clear();
+                                    app.net.srv_port.clear();
+                                    app.net.srv_focus = None;
+                                    app.net.srv_confirm = false;
+                                    app.net.srv_err.clear();
+                                    app.net.srv_menu = true;
+                                    net_send(app, NetCmd::ServerInfo);
+                                } else {
+                                    // say WHY nothing happens - a silent no-op
+                                    // read as a broken menu
+                                    app.net.status = "SERVER SETTINGS NEED A CONNECTION VIA LOCALHOST (127.0.0.1) - RECONNECT USING 127.0.0.1 OR LOCALHOST".into();
+                                    app.net.status_err = true;
+                                }
                             }
                         }
                         ui::NetHit::Back => {
@@ -2547,12 +2683,23 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 }
                 if app.net.srv_menu {
                     // SERVER (host settings) overlay, topmost; loopback only
-                    let sh = mpos.map(|(mx, my)| ui::srv_menu_hit(mx, my, W, H)).unwrap_or(ui::SrvHit::None);
-                    let (has_info, adv, ext, st, key) = match &app.net.srv_info {
-                        Some(i) => (true, i.advertising, i.external.clone(), i.status.clone(), i.has_key),
-                        None => (false, false, String::new(), String::new(), false),
+                    let sh = mpos.map(|(mx, my)| ui::srv_menu_hit(mx, my, W, H, app.net.srv_confirm))
+                        .unwrap_or(ui::SrvHit::None);
+                    let view = ui::SrvView {
+                        has_info: app.net.srv_info.is_some(),
+                        advertising: app.net.srv_info.as_ref().map(|i| i.advertising).unwrap_or(false),
+                        external_ip: app.net.srv_info.as_ref().map(|i| i.external_ip.clone()).unwrap_or_default(),
+                        external_port: app.net.srv_info.as_ref().map(|i| i.external_port).unwrap_or(0),
+                        lan_ip: app.net.srv_info.as_ref().map(|i| i.lan_ip.clone()).unwrap_or_default(),
+                        status: app.net.srv_info.as_ref().map(|i| i.status.clone()).unwrap_or_default(),
+                        has_key: app.net.srv_info.as_ref().map(|i| i.has_key).unwrap_or(false),
+                        ip_field: app.net.srv_ip.clone(),
+                        port_field: app.net.srv_port.clone(),
+                        focus: app.net.srv_focus,
+                        err: app.net.srv_err.clone(),
+                        confirm: app.net.srv_confirm,
                     };
-                    ui::draw_srv_menu(fb, W, H, has_info, adv, &ext, &st, key, sh, app.time);
+                    ui::draw_srv_menu(fb, W, H, &view, sh, app.time);
                 }
             }
             Some(g) => {

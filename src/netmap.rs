@@ -93,6 +93,9 @@ pub enum NetCmd {
     ServerInfo,
     /// Loopback-only: turn public-directory advertising on/off.
     SetAdvertise(bool),
+    /// Loopback-only: set the advertised external address (ip, port as text -
+    /// the server validates and answers with ServerInfo or Err).
+    SetExternal { ip: String, port: String },
     Ping,
     Disconnect,
 }
@@ -108,7 +111,7 @@ pub enum NetEvent {
     /// The PUBLIC SERVERS directory: live servers + status line.
     Directory(Vec<DirServer>, String),
     /// This server's directory/host status (loopback connections only).
-    ServerInfo { advertising: bool, external: String, status: String, has_key: bool },
+    ServerInfo { advertising: bool, external_ip: String, external_port: u16, lan_ip: String, status: String, has_key: bool },
     /// A shoutbox message from the server.
     Chat(String, String),
     /// An incoming trade offer addressed to this seat.
@@ -193,6 +196,7 @@ pub fn cmd_to_c2s(cmd: NetCmd) -> Option<C2S> {
         NetCmd::Directory => C2S::Directory,
         NetCmd::ServerInfo => C2S::ServerInfo,
         NetCmd::SetAdvertise(on) => C2S::SetAdvertise { on },
+        NetCmd::SetExternal { ip, port } => C2S::SetExternal { ip, port },
         NetCmd::Ping => C2S::Ping,
         NetCmd::Disconnect => return None,
     })
@@ -205,7 +209,7 @@ pub fn s2c_to_event(s2c: S2C) -> Option<NetEvent> {
         S2C::Lobby { seats, ready, started, host, max_players, rules } => NetEvent::Lobby { seats, ready, started, host, max_players, rules },
         S2C::Rooms { games } => NetEvent::Rooms(games),
         S2C::Directory { servers, status } => NetEvent::Directory(servers, status),
-        S2C::ServerInfo { advertising, external, status, has_key } => NetEvent::ServerInfo { advertising, external, status, has_key },
+        S2C::ServerInfo { advertising, external_ip, external_port, lan_ip, status, has_key } => NetEvent::ServerInfo { advertising, external_ip, external_port, lan_ip, status, has_key },
         S2C::Chat { name, msg } => NetEvent::Chat(name, msg),
         S2C::TradeOffer { from, give, get, cash_out, cash_in } => NetEvent::TradeOffer { from, give, get, cash_out, cash_in },
         S2C::TradeResult { ok, m, from } => NetEvent::TradeResult { ok, m, from },
