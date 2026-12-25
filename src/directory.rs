@@ -663,6 +663,45 @@ fn read_cache(path: &Path) -> Option<Vec<DirServer>> {
     std::fs::read_to_string(path).ok().map(|t| parse_directory_text(&t)).filter(|v| !v.is_empty())
 }
 
+/// Decide what (if anything) to write back to the shared list. Pure so the
+/// consent / self-removal rules are unit-testable without any IO.
+///
+/// Returns `(write_entries, should_write, is_removal)`:
+/// * `write_entries` - the list to persist. Self is included ONLY while we are
+///   advertising. Once advertising is switched off, self is stripped so the
+///   next write removes our (now stale) entry from the public file - this is
+///   what makes "turn advertising off" actually take effect online.
+/// * `should_write` - true only with an edit key AND a reason to touch the
+///   file: we are advertising (list self + ping-cleaned peers), or we are no
+///   longer advertising but our entry is still in the fetched list (the
+///   one-shot self-removal). A server that neither advertises nor is listed
+///   never writes, so browsing stays read-only.
+/// * `is_removal` - true for the self-removal case. The caller uses this to
+///   bypass the write cooldown, so a host that just switched advertising off
+///   is removed promptly instead of waiting out the 10-minute rate window.
+///   (An empty `write_entries` is allowed here: if we were the only entry,
+///   removing us correctly leaves an empty list.)
+pub fn plan_writeback(
+    cfg: &DirConfig,
+    entries: &[DirServer],
+    self_addr: Option<&str>,
+    self_was_listed: bool,
+) -> (Vec<DirServer>, bool, bool) {
+    let is_removal = !cfg.advertise && self_was_listed;
+    let write_entries: Vec<DirServer> = if cfg.advertise {
+        entries.to_vec()
+    } else {
+        entries
+            .iter()
+            .filter(|d| self_addr != Some(d.addr.as_str()))
+            .cloned()
+            .collect()
+    };
+    let should_write = !cfg.edit_key.is_empty()
+        && ((cfg.advertise && !write_entries.is_empty()) || is_removal);
+    (write_entries, should_write, is_removal)
+}
+
 // ----------------------------------------------------------------- cycles
 
 /// One directory cycle: fetch -> connection-check -> parse -> ping ->
@@ -730,6 +769,12 @@ pub async fn directory_cycle(
     } else {
         Some(format!("{}:{}", cfg.external_ip.trim(), cfg.external_port))
     };
+    // Was our entry already in the fetched list? Captured BEFORE `base` is
+    // consumed below; drives the one-shot self-removal write when advertising
+    // is switched off (see plan_writeback).
+    let self_was_listed = self_addr
+        .as_ref()
+        .map_or(false, |a| base.iter().any(|d| &d.addr == a));
 
     // Ping every OTHER entry concurrently; keep only the live ones.
     let futures: Vec<_> = base
@@ -763,32 +808,47 @@ pub async fn directory_cycle(
         st.servers = entries.clone();
         st.status = status;
         st.fetched_at = now;
-        st.self_listed = self_addr.is_some();
+        // "listed" means we are actively advertising ourselves into the public
+        // file, not merely that we know our own address.
+        st.self_listed = cfg.advertise && self_addr.is_some();
     }
 
-    // Write-back: only with explicit consent (advertise) AND an edit key.
-    if cfg.advertise && !cfg.edit_key.is_empty() && !entries.is_empty() {
+    // Write-back. plan_writeback decides the list and whether/why we write:
+    //   * advertising + edit key  -> persist self + ping-cleaned peers
+    //   * advertising off, but our entry is still in the fetched list
+    //                             -> one-shot SELF-REMOVAL (strips our stale
+    //                                entry so "turn advertising off" takes
+    //                                effect online, even if we were the only
+    //                                server and the result is an empty list)
+    //   * otherwise               -> no write (browsing stays read-only)
+    let (write_entries, should_write, is_removal) =
+        plan_writeback(cfg, &entries, self_addr.as_deref(), self_was_listed);
+    if should_write {
         if *backoff > 0 {
             *backoff -= 1;
-        } else if *last_write_ts == 0 || now.saturating_sub(*last_write_ts) >= WRITE_COOLDOWN_SECS {
-            let addrs: Vec<String> = entries.iter().map(|d| d.addr.clone()).collect();
+        } else if is_removal || *last_write_ts == 0 || now.saturating_sub(*last_write_ts) >= WRITE_COOLDOWN_SECS {
+            let addrs: Vec<String> = write_entries.iter().map(|d| d.addr.clone()).collect();
             if last_written.as_ref() != Some(&addrs) {
-                let content = render_directory(&entries, now);
+                let content = render_directory(&write_entries, now);
                 if let Some(uuid) = extract_uuid(&cfg.directory_url) {
-                    let (base, uuid, key, cont) = (
+                    let (wbase, uuid, key, cont) = (
                         cfg.api_base.clone(),
                         uuid,
                         cfg.edit_key.clone(),
                         content,
                     );
-                    let wr = tokio::task::spawn_blocking(move || post_update(&base, &uuid, &key, &cont))
+                    let wr = tokio::task::spawn_blocking(move || post_update(&wbase, &uuid, &key, &cont))
                         .await
                         .unwrap_or(WriteResult::Err("write task failed".into()));
                     match wr {
                         WriteResult::Ok => {
                             *last_written = Some(addrs);
                             *last_write_ts = now;
-                            eprintln!("[dir] shared list updated ({} servers)", entries.len());
+                            if is_removal {
+                                eprintln!("[dir] removed our entry from the shared list (advertising off)");
+                            } else {
+                                eprintln!("[dir] shared list updated ({} servers)", write_entries.len());
+                            }
                         }
                         WriteResult::Backoff => {
                             *backoff = BACKOFF_CYCLES;
@@ -848,6 +908,47 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].addr, "a.example:2");
         assert_eq!(got[1].addr, "b.example:1");
+    }
+
+    /// The write-back gate: advertising + key writes self; switching
+    /// advertising off while listed triggers a one-shot self-removal (even
+    /// when we are the only entry); a server that is neither advertising nor
+    /// listed - or has no key - never writes.
+    #[test]
+    fn plan_writeback_consent_and_self_removal() {
+        let self_addr = "1.2.3.4:7777";
+        let two = vec![d("1.2.3.4:7777"), d("9.9.9.9:7777")];
+        let only_self = vec![d("1.2.3.4:7777")];
+
+        // advertising ON + key: persist the whole list, self included
+        let mut cfg = DirConfig::default();
+        cfg.advertise = true;
+        cfg.edit_key = "k".to_string();
+        let (we, sw, rem) = plan_writeback(&cfg, &two, Some(self_addr), true);
+        assert!(sw && !rem);
+        assert_eq!(we.len(), 2);
+
+        // advertising OFF + key + we are still listed: strip self (removal)
+        cfg.advertise = false;
+        let (we, sw, rem) = plan_writeback(&cfg, &two, Some(self_addr), true);
+        assert!(sw && rem, "switching advertising off must write a removal");
+        assert_eq!(we.len(), 1);
+        assert_eq!(we[0].addr, "9.9.9.9:7777");
+
+        // ...and even when we were the ONLY entry (result is an empty list)
+        let (we, sw, rem) = plan_writeback(&cfg, &only_self, Some(self_addr), true);
+        assert!(sw && rem);
+        assert!(we.is_empty());
+
+        // advertising OFF + we are NOT listed: browsing stays read-only
+        let (_we, sw, rem) = plan_writeback(&cfg, &two, Some(self_addr), false);
+        assert!(!sw && !rem);
+
+        // no edit key: never write, even while advertising
+        cfg.advertise = true;
+        cfg.edit_key = String::new();
+        let (_we, sw, _rem) = plan_writeback(&cfg, &two, Some(self_addr), true);
+        assert!(!sw);
     }
 
     #[test]
