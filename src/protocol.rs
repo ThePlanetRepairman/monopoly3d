@@ -96,6 +96,11 @@ pub enum C2S {
     /// single validation error message; an empty `ip` clears the stored
     /// address. Rejected for remote addresses.
     SetExternal { ip: String, port: String },
+    /// Loopback-only admin: fetch this machine's external (internet-facing)
+    /// IP from public echo services, so the SERVER menu can prefill the
+    /// field instead of the host having to look it up by hand. Rejected
+    /// for remote addresses.
+    DetectIp,
     /// Shoutbox message. Seated players chat under their seat name (the
     /// client-supplied `name` is ignored for them - no spoofing). Browsers
     /// must supply a name; no name, no chat.
@@ -155,6 +160,10 @@ pub enum S2C {
         status: String,
         has_key: bool,
     },
+    /// Answer to C2S::DetectIp (loopback connections only): the external
+    /// IP as the internet sees this machine, and the echo service that
+    /// reported it (shown in the SERVER menu as "DETECTED VIA ...").
+    IpDetected { ip: String, via: String },
     /// A shoutbox message from another player.
     Chat { name: String, msg: String },
     /// An incoming trade offer, unicast to the target seat only.

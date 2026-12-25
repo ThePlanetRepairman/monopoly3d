@@ -21,6 +21,7 @@
 //! The pure logic (parse / render / classify / config) lives at the top
 //! and is unit-tested; the IO helpers at the bottom are thin wrappers.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -411,6 +412,148 @@ pub async fn ping_server(addr: &str) -> bool {
     }).await.unwrap_or(false)
 }
 
+// ------------------------------------------------ external IP detection
+
+/// Is this a private / local address (RFC1918, loopback, link-local,
+/// CGNAT space, IPv6 ULA)? Used to tell "a peer on (or near) our own
+/// network" from "a peer out on the internet" for the self-entry
+/// adaptation below. Written out explicitly instead of leaning on
+/// `IpAddr::is_private`, whose range table varies between std versions.
+pub fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 10
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+                || o[0] == 127
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unicast_link_local() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// Swap the SELF entry of a directory view for an address the given peer
+/// can reach THIS server on directly:
+/// * a loopback peer (the host machine itself) gets 127.0.0.1 / [::1] -
+///   the server always listens there;
+/// * a peer in the same /24 as the server's LAN address gets that LAN
+///   address - routers frequently refuse to hairpin the public IP back
+///   to the server, and the LAN address needs no hairpin at all;
+/// * everybody else (the internet) keeps the advertised public address.
+///
+/// Every OTHER entry is never touched: other servers on the internet keep
+/// their address exactly as ping-verified. Returns the input unchanged
+/// when there is nothing to adapt (no self entry, no usable LAN address).
+pub fn adapt_self_for_peer(
+    servers: &[DirServer],
+    self_addr: Option<&str>,
+    lan_ip: &str,
+    peer: IpAddr,
+) -> Vec<DirServer> {
+    let Some(self_addr) = self_addr else { return servers.to_vec() };
+    let Some(idx) = self_addr.rfind(':') else { return servers.to_vec() };
+    let port = &self_addr[idx + 1..];
+    let repl: String = if peer.is_loopback() {
+        if peer.is_ipv6() { format!("[::1]:{}", port) } else { format!("127.0.0.1:{}", port) }
+    } else if is_private_ip(peer) {
+        let Ok(IpAddr::V4(la)) = lan_ip.trim().parse::<IpAddr>() else { return servers.to_vec() };
+        let IpAddr::V4(pa) = peer else { return servers.to_vec() };
+        if la.octets()[..3] != pa.octets()[..3] {
+            // different subnet: the LAN address may not route to this peer
+            return servers.to_vec();
+        }
+        format!("{}:{}", la, port)
+    } else {
+        return servers.to_vec();
+    };
+    servers
+        .iter()
+        .map(|d| if d.addr == self_addr { DirServer { addr: repl.clone() } } else { d.clone() })
+        .collect()
+}
+
+/// Parse an IP out of a JSON echo body: accepts `{"ip": "..."}` (ipify)
+/// and `{"origin": "..."}` (httpbin) - same idea, different key names.
+pub fn parse_json_ip(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let ip = v.get("ip").or_else(|| v.get("origin"))?.as_str()?.trim();
+    if ip.is_empty() || ip.parse::<IpAddr>().is_err() {
+        return None;
+    }
+    Some(ip.to_string())
+}
+
+/// Parse the `ip=` line out of a Cloudflare trace body
+/// (`https://1.1.1.1/cdn-cgi/trace` answers `key=value` lines).
+pub fn parse_cf_trace_ip(body: &str) -> Option<String> {
+    let line = body.lines().find(|l| l.starts_with("ip="))?;
+    let ip = line[3..].trim();
+    if ip.is_empty() || ip.parse::<IpAddr>().is_err() {
+        return None;
+    }
+    Some(ip.to_string())
+}
+
+/// Parse a plain-text echo body (icanhazip / ifconfig.me style).
+pub fn parse_plain_ip(body: &str) -> Option<String> {
+    let ip = body.trim();
+    if ip.is_empty() || ip.parse::<IpAddr>().is_err() {
+        return None;
+    }
+    Some(ip.to_string())
+}
+
+/// How to read an echo service's answer.
+#[derive(Clone, Copy, PartialEq)]
+enum EchoKind { CfTrace, Json, Plain }
+
+/// Fetch this machine's external IP the way the internet sees it: query
+/// public echo services in order and take the first valid answer. One
+/// service failing (down, rate-limited, or - as on networks whose DNS
+/// filter hijacks echo domains - blocked by a local filter) is normal;
+/// the next one covers it. The FIRST service is queried by IP literal,
+/// so it needs no DNS at all and cannot be hijacked by a DNS filter.
+/// Returns (ip, service-name); `Err` explains the last failure when NO
+/// service answered with a valid IP.
+pub fn detect_external_ip() -> Result<(String, String), String> {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(8)))
+        .build()
+        .new_agent();
+    let ua = user_agent();
+    let services: [(&str, &str, EchoKind); 4] = [
+        ("CLOUDFLARE (1.1.1.1)", "https://1.1.1.1/cdn-cgi/trace", EchoKind::CfTrace),
+        ("API.IPIFY.ORG", "https://api.ipify.org?format=json", EchoKind::Json),
+        ("HTTPBIN.ORG", "https://httpbin.org/ip", EchoKind::Json),
+        ("ICANHAZIP.COM", "https://icanhazip.com", EchoKind::Plain),
+    ];
+    let mut last = String::from("no echo service replied");
+    for (name, url, kind) in services {
+        let body = match agent.get(url).header("User-Agent", ua.clone()).call() {
+            Ok(r) => match r.into_body().read_to_string() {
+                Ok(b) => b,
+                Err(e) => { last = format!("{}: unreadable answer ({})", name, e); continue; }
+            },
+            Err(ureq::Error::StatusCode(code)) => { last = format!("{}: HTTP {}", name, code); continue; }
+            Err(e) => { last = format!("{}: {}", name, e); continue; }
+        };
+        let parsed = match kind {
+            EchoKind::CfTrace => parse_cf_trace_ip(&body),
+            EchoKind::Json => parse_json_ip(&body),
+            EchoKind::Plain => parse_plain_ip(&body),
+        };
+        match parsed {
+            Some(ip) => return Ok((ip, name.to_string())),
+            None => last = format!("{}: answer was not a valid IP", name),
+        }
+    }
+    Err(last)
+}
+
 // ------------------------------------------------------------- cache file
 
 fn cache_path_for(config_path: &Path) -> PathBuf {
@@ -444,6 +587,15 @@ pub async fn directory_cycle(
             .await
             .unwrap_or(RawFetch::Net("fetch task failed".into()))
     };
+    // observability: a failing fetch is otherwise silent (clients only see
+    // the status line); one line per failed cycle is cheap and answers
+    // "why is the list stale?" without guessing
+    match &raw {
+        RawFetch::Net(e) => eprintln!("[dir] fetch failed: {}", e),
+        RawFetch::Http(code) => eprintln!("[dir] fetch answered HTTP {}", code),
+        RawFetch::NotFound => eprintln!("[dir] shared list file not found (404)"),
+        RawFetch::Ok(_) => {}
+    }
 
     let cache = read_cache(cache_path);
     // The connection check only runs when the fetch did not plainly
@@ -657,6 +809,71 @@ mod tests {
         assert_eq!(round.advertise, c.advertise);
         assert_eq!(round.directory_url, c.directory_url);
         assert_eq!(round.external_port, c.external_port);
+    }
+
+    #[test]
+    fn detect_parsers() {
+        // JSON: ipify's "ip" key AND httpbin's "origin" key
+        assert_eq!(parse_json_ip(r#"{"ip":"45.142.234.243"}"#).as_deref(), Some("45.142.234.243"));
+        assert_eq!(parse_json_ip("  {\"origin\": \"84.22.12.7\"}  ").as_deref(), Some("84.22.12.7"));
+        assert_eq!(parse_json_ip("not json"), None);
+        assert_eq!(parse_json_ip(r#"{"ip":"999.1.1.1"}"#), None);
+        assert_eq!(parse_json_ip(r#"{"nope":1}"#), None);
+        // Cloudflare trace: key=value lines, the ip= one
+        assert_eq!(parse_cf_trace_ip("fl=abc\nip=45.142.234.243\nts=\n").as_deref(), Some("45.142.234.243"));
+        assert_eq!(parse_cf_trace_ip("no ip here\nfoo=bar"), None);
+        assert_eq!(parse_cf_trace_ip("ip=\n"), None);
+        // plain text
+        assert_eq!(parse_plain_ip("  84.22.12.7 \n").as_deref(), Some("84.22.12.7"));
+        assert_eq!(parse_plain_ip("::1"), Some("::1".to_string()));
+        assert_eq!(parse_plain_ip("hello"), None);
+        assert_eq!(parse_plain_ip(""), None);
+    }
+
+    #[test]
+    fn private_ip_ranges() {
+        let p = |s: &str| s.parse::<IpAddr>().unwrap();
+        for t in ["10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.5", "127.0.0.1", "169.254.10.1", "100.64.0.1", "::1", "fe80::1", "fd12::3"] {
+            assert!(is_private_ip(p(t)), "{} should be private", t);
+        }
+        for f in ["8.8.8.8", "45.142.234.243", "172.15.0.1", "172.32.0.1", "192.169.1.1", "100.128.0.1", "2001:4860:4860::8888"] {
+            assert!(!is_private_ip(p(f)), "{} should be public", f);
+        }
+    }
+
+    #[test]
+    fn adapt_self_entry() {
+        let srvs = vec![d("45.142.234.243:7777"), d("other.example:7777")];
+        let self_a = Some("45.142.234.243:7777");
+        let lan = "192.168.1.224";
+        let p = |s: &str| s.parse::<IpAddr>().unwrap();
+        // loopback peer (the host machine) -> 127.0.0.1, others untouched
+        let got = adapt_self_for_peer(&srvs, self_a, lan, p("127.0.0.1"));
+        assert_eq!(got[0].addr, "127.0.0.1:7777");
+        assert_eq!(got[1].addr, "other.example:7777");
+        // IPv6 loopback peer -> [::1]
+        let got = adapt_self_for_peer(&srvs, self_a, lan, p("::1"));
+        assert_eq!(got[0].addr, "[::1]:7777");
+        // same-/24 LAN peer -> the LAN address (no hairpin needed)
+        let got = adapt_self_for_peer(&srvs, self_a, lan, p("192.168.1.50"));
+        assert_eq!(got[0].addr, "192.168.1.224:7777");
+        assert_eq!(got[1].addr, "other.example:7777");
+        // different subnet -> untouched (the LAN address may not route)
+        let got = adapt_self_for_peer(&srvs, self_a, lan, p("192.168.2.50"));
+        assert_eq!(got[0].addr, "45.142.234.243:7777");
+        // internet peer -> untouched
+        let got = adapt_self_for_peer(&srvs, self_a, lan, p("8.8.8.8"));
+        assert_eq!(got[0].addr, "45.142.234.243:7777");
+        // no self entry / no usable LAN -> untouched
+        let got = adapt_self_for_peer(&srvs, None, lan, p("192.168.1.50"));
+        assert_eq!(got[0].addr, "45.142.234.243:7777");
+        let got = adapt_self_for_peer(&srvs, self_a, "", p("192.168.1.50"));
+        assert_eq!(got[0].addr, "45.142.234.243:7777");
+        let got = adapt_self_for_peer(&srvs, self_a, "unknown", p("192.168.1.50"));
+        assert_eq!(got[0].addr, "45.142.234.243:7777");
+        // IPv6 peer with an IPv4 LAN -> untouched (no common subnet)
+        let got = adapt_self_for_peer(&srvs, self_a, lan, p("fe80::1"));
+        assert_eq!(got[0].addr, "45.142.234.243:7777");
     }
 
     #[test]

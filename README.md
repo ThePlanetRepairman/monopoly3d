@@ -94,7 +94,15 @@ button opening a host-settings overlay with:
 * a condensed **port-forwarding explainer** - which router port to map to
   this machine's LAN IP and port (the LAN address is detected for you);
 * editable **external IP + port fields** with a SAVE button (the server
-  validates and persists them, and an empty IP clears the address);
+  validates and persists them, and an empty IP clears the address) and a
+  **DETECT** button that looks the external IP up for you via public echo
+  services (ipify / icanhazip / ifconfig.me, tried in order) and prefills
+  the field - SAVE still has to be pressed to keep it;
+* **LAN-aware self entry**: peers on the host machine itself or on the
+  server's own subnet are shown the server's directly reachable address
+  (127.0.0.1 / the LAN IP) instead of the public one, so they never depend
+  on the router hairpinning the public IP back; internet players keep the
+  public address and every other listed server is shown unchanged;
 * the advertising toggle, with an unavoidable
   **"ARE YOU SURE? CLICK OK TO ADVERTISE YOUR SERVER TO THE WORLD"**
   confirmation before anything is published; switching off needs no

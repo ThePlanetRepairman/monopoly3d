@@ -48,7 +48,7 @@ use tokio_tungstenite::{accept_async_with_config, WebSocketStream};
 
 use std::path::{Path, PathBuf};
 
-use monopoly3d_lib::directory::{load_config, save_config, CfgShared, DirShared, DirState};
+use monopoly3d_lib::directory::{adapt_self_for_peer, detect_external_ip, load_config, save_config, CfgShared, DirShared, DirState};
 use monopoly3d_lib::game::{Game, Kind, Phase, Rules, BOARD, AUCTION_STEP};
 use monopoly3d_lib::protocol::{sanitize_game, sanitize_name, C2S, GameInfo, S2C};
 
@@ -1332,7 +1332,23 @@ async fn handle_message(
                 return;
             }
             let st = hub.state.lock().await;
-            send(S2C::Directory { servers: st.servers.clone(), status: st.status.clone() });
+            // A peer on the host machine itself, or on the same LAN as the
+            // server, gets the SELF entry rewritten to an address that
+            // reaches this server DIRECTLY - routers frequently refuse to
+            // hairpin the public IP back to the server, and the LAN address
+            // needs no hairpin at all. Every other entry (real internet
+            // servers) keeps its ping-verified address untouched.
+            let self_addr = if cfg.external_ip.trim().is_empty() {
+                None
+            } else {
+                Some(format!("{}:{}", cfg.external_ip.trim(), cfg.external_port))
+            };
+            let peer = match addr.ip() {
+                IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+                v4 => v4,
+            };
+            let servers = adapt_self_for_peer(&st.servers, self_addr.as_deref(), &local_lan_ip(), peer);
+            send(S2C::Directory { servers, status: st.status.clone() });
         }
         C2S::ServerInfo => {
             if !peer_is_loopback(*addr) {
@@ -1392,6 +1408,29 @@ async fn handle_message(
             eprintln!("[{}] external address set to {} via loopback menu", addr,
                 if ip.is_empty() { "CLEARED".to_string() } else { format!("{}:{}", ip, port_n) });
             send_server_info(hub, send).await;
+        }
+
+        C2S::DetectIp => {
+            if !peer_is_loopback(*addr) {
+                eprintln!("[{}] rejected DETECT IP (non-loopback peer)", addr);
+                send(S2C::Err { m: "SERVER settings are host-machine only (connect from localhost)".into() });
+                return;
+            }
+            // the blocking echo-service queries run off the async workers
+            let (ip, via) = match tokio::task::spawn_blocking(detect_external_ip).await {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    eprintln!("[{}] external ip detection failed: {}", addr, e);
+                    send(S2C::Err { m: format!("EXTERNAL IP DETECTION FAILED: {}", e.to_uppercase()) });
+                    return;
+                }
+                Err(e) => {
+                    send(S2C::Err { m: format!("EXTERNAL IP DETECTION FAILED: {}", e) });
+                    return;
+                }
+            };
+            eprintln!("[{}] external ip detected: {} (via {})", addr, ip, via);
+            send(S2C::IpDetected { ip, via });
         }
 
         C2S::Ping => {

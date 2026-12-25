@@ -554,6 +554,12 @@ pub struct NetState {
     pub srv_focus: Option<usize>,
     pub srv_confirm: bool,
     pub srv_err: String,
+    /// SERVER overlay: note line under the address fields (e.g. "DETECTED
+    /// VIA API.IPIFY.ORG - PRESS SAVE TO KEEP"); cleared by a ServerInfo
+    /// reply or when the host starts typing.
+    pub srv_note: String,
+    /// SERVER overlay: an external-IP detection is in flight (button dim).
+    pub srv_detecting: bool,
     pub last_list: f32,
     pub status: String,
     pub status_err: bool,
@@ -611,6 +617,8 @@ impl NetState {
             srv_focus: None,
             srv_confirm: false,
             srv_err: String::new(),
+            srv_note: String::new(),
+            srv_detecting: false,
             last_list: 0.0,
             status: "ENTER A SERVER ADDRESS TO PLAY ONLINE".into(),
             status_err: false,
@@ -1089,9 +1097,17 @@ pub fn net_event(app: &mut App, ev: NetEvent) {
             // the reply is authoritative: refill the editable fields with
             // what the server actually stored (also normalises typos)
             n.srv_err.clear();
+            n.srv_note.clear();
+            n.srv_detecting = false;
             n.srv_ip = external_ip.clone();
             n.srv_port = if external_port >= 1 { external_port.to_string() } else { String::new() };
             n.srv_info = Some(SrvInfoView { advertising, external_ip, external_port, lan_ip, status, has_key });
+        }
+        NetEvent::IpDetected { ip, via } => {
+            // prefill the field - the host still presses SAVE to keep it
+            n.srv_detecting = false;
+            n.srv_ip = ip;
+            n.srv_note = format!("DETECTED VIA {} - PRESS SAVE TO KEEP", via);
         }
         NetEvent::Rooms(games) => {
             n.connected = true;
@@ -1230,6 +1246,8 @@ pub fn net_event(app: &mut App, ev: NetEvent) {
                 // the status line behind it is dimmed and easy to miss
                 n.srv_err = m.clone();
             }
+            // a failed detection must not leave the DETECT button dimmed
+            n.srv_detecting = false;
             if let Some(g) = app.game.as_mut() { g.log(format!("SERVER: {}", m)); }
             // a rejected offer must not leave the client stuck "waiting"
             if app.trade.await_resp {
@@ -1857,8 +1875,18 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                             .unwrap_or(ui::SrvHit::None);
                         if mouse_clicked {
                             match sh {
-                                ui::SrvHit::Field(i) => app.net.srv_focus = Some(i),
+                                ui::SrvHit::Field(i) => { app.net.srv_focus = Some(i); app.net.srv_note.clear(); }
                                 ui::SrvHit::Save => srv_save_external(app),
+                                ui::SrvHit::Detect => {
+                                    // ask the SERVER (loopback) to look up the
+                                    // external IP via public echo services;
+                                    // the reply prefills the field, SAVE keeps it
+                                    if !app.net.srv_detecting {
+                                        app.net.srv_detecting = true;
+                                        app.net.srv_note.clear();
+                                        net_send(app, NetCmd::DetectIp);
+                                    }
+                                }
                                 ui::SrvHit::Toggle => {
                                     let cur = app.net.srv_info.as_ref().map(|i| i.advertising).unwrap_or(false);
                                     if cur {
@@ -1940,6 +1968,8 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                                     app.net.srv_focus = None;
                                     app.net.srv_confirm = false;
                                     app.net.srv_err.clear();
+                                    app.net.srv_note.clear();
+                                    app.net.srv_detecting = false;
                                     app.net.srv_menu = true;
                                     net_send(app, NetCmd::ServerInfo);
                                 } else {
@@ -2697,6 +2727,8 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         port_field: app.net.srv_port.clone(),
                         focus: app.net.srv_focus,
                         err: app.net.srv_err.clone(),
+                        note: app.net.srv_note.clone(),
+                        detecting: app.net.srv_detecting,
                         confirm: app.net.srv_confirm,
                     };
                     ui::draw_srv_menu(fb, W, H, &view, sh, app.time);

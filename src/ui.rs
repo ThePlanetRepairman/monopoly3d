@@ -2255,7 +2255,7 @@ pub fn draw_dir_menu(fb: &mut [u32], w: usize, h: usize, servers: &[DirServer], 
 /// Hit results for the server-settings overlay. The publish confirmation
 /// is modal: while it is up, only ConfirmYes / ConfirmNo / None answer.
 #[derive(PartialEq)]
-pub enum SrvHit { None, Field(usize), Save, Toggle, ConfirmYes, ConfirmNo, Close }
+pub enum SrvHit { None, Field(usize), Save, Detect, Toggle, ConfirmYes, ConfirmNo, Close }
 
 /// Everything the SERVER overlay renders, pre-built by the app so the draw
 /// function needs no borrow of the whole app state.
@@ -2273,12 +2273,17 @@ pub struct SrvView {
     pub focus: Option<usize>,
     /// server rejection / validation error, shown INSIDE the overlay
     pub err: String,
+    /// green note line under the address fields (detection feedback)
+    pub note: String,
+    /// an external-IP detection is in flight (dims the DETECT button)
+    pub detecting: bool,
     pub confirm: bool,
 }
 
 pub struct SrvRects {
     pub card: (i64, i64, i64, i64),
     pub ip_field: (i64, i64, i64, i64),
+    pub detect: (i64, i64, i64, i64),
     pub port_field: (i64, i64, i64, i64),
     pub save: (i64, i64, i64, i64),
     pub toggle: (i64, i64, i64, i64),
@@ -2299,9 +2304,10 @@ pub fn srv_menu_rects(w: usize, h: usize) -> SrvRects {
     let ky = (h as i64 - kh) / 2;
     SrvRects {
         card: (x, y, cw, ch),
-        ip_field: (x + 40, y + 170, 330, 42),
-        port_field: (x + 400, y + 170, 90, 42),
-        save: (x + 510, y + 170, 110, 42),
+        ip_field: (x + 40, y + 170, 240, 42),
+        detect: (x + 290, y + 170, 100, 42),
+        port_field: (x + 400, y + 170, 80, 42),
+        save: (x + 490, y + 170, 130, 42),
         toggle: (x + 40, y + 520, 300, 48),
         close: (x + 380, y + 520, 240, 48),
         confirm_card: (kx, ky, kw, kh),
@@ -2319,6 +2325,7 @@ pub fn srv_menu_hit(mx: i64, my: i64, w: usize, h: usize, confirm: bool) -> SrvH
         return SrvHit::None;
     }
     if nr(mx, my, r.ip_field.0, r.ip_field.1, r.ip_field.2, r.ip_field.3) { return SrvHit::Field(0); }
+    if nr(mx, my, r.detect.0, r.detect.1, r.detect.2, r.detect.3) { return SrvHit::Detect; }
     if nr(mx, my, r.port_field.0, r.port_field.1, r.port_field.2, r.port_field.3) { return SrvHit::Field(1); }
     if nr(mx, my, r.save.0, r.save.1, r.save.2, r.save.3) { return SrvHit::Save; }
     if nr(mx, my, r.toggle.0, r.toggle.1, r.toggle.2, r.toggle.3) { return SrvHit::Toggle; }
@@ -2362,6 +2369,12 @@ pub fn draw_srv_menu(fb: &mut [u32], w: usize, h: usize, v: &SrvView, hov: SrvHi
     draw_field(fb, w, h, r.port_field, "PORT", &v.port_field,
         "7777", v.focus == Some(1), hov == SrvHit::Field(1), t);
     btn(fb, w, h, r.save, "SAVE", false, false, hov == SrvHit::Save, t);
+    // look the external IP up automatically instead of typing it by hand
+    btn(fb, w, h, r.detect, "DETECT", v.detecting, false, hov == SrvHit::Detect, t);
+    if !v.note.is_empty() {
+        let note: String = v.note.chars().take(60).collect();
+        text_shadow(fb, w, h, lx, r.card.1 + 222, &note, 1, rgb(140, 220, 160));
+    }
     // the noob-host port-forwarding explainer, condensed
     let p = if v.external_port >= 1 { v.external_port } else { 7777 };
     let y0 = r.card.1 + 244;
@@ -2374,7 +2387,7 @@ pub fn draw_srv_menu(fb: &mut [u32], w: usize, h: usize, v: &SrvView, hov: SrvHi
     text_shadow(fb, w, h, lx, y0 + 56,
         "   MANUAL; GIVE THIS PC A FIXED LOCAL IP FIRST)", 1, rgb(150, 165, 195));
     text_shadow(fb, w, h, lx, y0 + 78,
-        "2. SAVE THE EXTERNAL IP ABOVE, THEN SWITCH ADVERTISING ON.", 1, rgb(150, 165, 195));
+        "2. HIT DETECT (OR TYPE THE IP), SAVE, THEN SWITCH ADVERTISING ON.", 1, rgb(150, 165, 195));
     // status rows
     let ly = r.card.1 + 352;
     text_shadow(fb, w, h, lx, ly, "ADVERTISING", 1, rgb(150, 170, 205));
