@@ -770,6 +770,7 @@ pub fn rules_menu_hitctx(app: &App, panel: bool) -> ui::HitCtx {
         mort: false, mort_rows: 0, opt_open: false, game_over: false,
         trade: false, trade_await: false, trade_rows: 0,
         net_popup: false, net_panel: panel, rules_menu: true, auc: false,
+        roll_pill: false, roll_text: String::new(),
         np_host: app.net.host, np_started: app.net.started,
         np_active: app.net.net_active,
         np_humans: ui::lobby_humans(&app.net.lobby),
@@ -1429,6 +1430,30 @@ pub fn build_pick(g: &Game, cycle: &mut usize) -> Option<usize> {
     let pick = spots[*cycle % spots.len()];
     *cycle += 1;
     Some(pick)
+}
+
+/// Whether the top prompt pill is currently a click-to-roll button, plus the
+/// exact text it shows (so the hit rect matches the painted pill). Computed
+/// once per frame and shared by the hit-test context and the click handler.
+struct RollPrompt {
+    is_roll: bool,
+    text: String,
+}
+
+/// Single source of truth for "is the prompt pill a roll button right now?".
+/// Both the click handler and the hover/hit context call this, so they can
+/// never disagree about when a click on the pill counts as a roll.
+fn roll_prompt_state(app: &App, anim_active: bool, buy_showing: bool) -> RollPrompt {
+    let g = match app.game.as_ref() { Some(g) => g, None => {
+        return RollPrompt { is_roll: false, text: String::new() };
+    } };
+    let my_turn = !app.net.net_active || g.current == app.net.seat;
+    let pill_hidden = anim_active || buy_showing || app.trade.open
+        || app.net.popup.is_some() || app.opt_open || app.mort_menu
+        || app.build_menu || app.rules_menu || g.phase == Phase::GameOver;
+    let is_roll = my_turn && !pill_hidden && g.phase == Phase::Roll
+        && !g.awaiting_end && !g.cur().is_ai();
+    RollPrompt { is_roll, text: prompt_for(g, my_turn) }
 }
 
 pub fn human_build(app: &mut App) {
@@ -2186,6 +2211,11 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 (human_buy && g.buy_space.is_some(), end_show, g.player_props(g.current).len(),
                  g.phase == Phase::GameOver, tr, auc_showing)
             };
+            // The prompt pill doubles as a ROLL button: clickable exactly when
+            // it is showing a roll request, it is our turn, and nothing (modal,
+            // animation, buy/trade popup) is covering the board. Shared helper
+            // so the hit-test context and the click handler always agree.
+            let roll_prompt = roll_prompt_state(app, anim_active, buy_showing);
             // popup over the game: kind-aware; passive notices dismiss on
             // any key, Y/N answer the interactive ones
             if app.net.popup.is_some() {
@@ -2265,6 +2295,10 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 net_panel: app.net.screen == NetScreen::Panel,
                 rules_menu: app.rules_menu,
                 auc: auc_showing,
+                // the prompt pill is a click-to-roll button while it asks for
+                // a roll and no modal/animation is on top of it
+                roll_pill: roll_prompt.is_roll,
+                roll_text: roll_prompt.text.clone(),
                 np_host: app.net.host,
                 np_started: app.net.started,
                 np_active: app.net.net_active,
@@ -2323,6 +2357,24 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                                 net_send(app, NetCmd::Act { a: "end".into(), space: None });
                             } else {
                                 app.game.as_mut().unwrap().end_turn();
+                            }
+                        }
+                    }
+                    IHit::Roll => {
+                        // clicking the prompt pill rolls, same guards as SPACE:
+                        // our turn, no animation, nothing modal on top
+                        let can = roll_prompt.is_roll && !anim_active
+                            && !app.opt_open && !app.mort_menu && !app.build_menu
+                            && !app.trade.open && app.net.popup.is_none() && !app.rules_menu;
+                        if can {
+                            if app.net.net_active {
+                                net_send(app, NetCmd::Act { a: "roll".into(), space: None });
+                            } else if let Some(g) = app.game.as_mut() {
+                                let before = snap_positions(g);
+                                g.roll();
+                                if let Some(a) = make_anim(g, &before) {
+                                    app.anim = Some(a);
+                                }
                             }
                         }
                     }
@@ -2763,6 +2815,8 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     (human_buy && g.buy_space.is_some(), end_show, g.player_props(g.current).len(),
                      g.phase == Phase::GameOver, tr, auc_showing)
                 };
+                // same roll-pill state as the click handler (shared fn, same inputs)
+                let roll_prompt = roll_prompt_state(app, anim_active, buy_showing);
                 let hctx = ui::HitCtx {
                 bld: app.build_menu,
                 bld_rows: app.game.as_ref().map(|g| g.build_menu_spaces(g.current).len()).unwrap_or(0),
@@ -2773,6 +2827,11 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     net_panel: app.net.screen == NetScreen::Panel,
                     rules_menu: app.rules_menu,
                     auc: auc_showing,
+                    // hover highlight uses the same roll-pill state as the click
+                    // handler computed above (the prompt is only hidden for the
+                    // animation / buy / trade / popup cases the draw code checks)
+                    roll_pill: roll_prompt.is_roll,
+                    roll_text: roll_prompt.text.clone(),
                     np_host: app.net.host,
                     np_started: app.net.started,
                     np_active: app.net.net_active,

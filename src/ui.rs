@@ -248,9 +248,11 @@ pub enum IHit {
     BldClose,           // build menu: CLOSE
     AucBid(u32),        // auction panel: bid +amount
     AucPass,            // auction panel: pass out
+    Roll,               // the top prompt pill clicked while it says "roll the dice"
 }
 
 /// Everything the in-game hit test needs to know about visible UI.
+#[derive(Clone)]
 pub struct HitCtx {
     pub w: usize,
     pub h: usize,
@@ -274,6 +276,11 @@ pub struct HitCtx {
     pub np_humans: usize,  // panel: humans in lobby
     pub rules_menu: bool,  // house-rules menu open (modal, topmost)
     pub auc: bool,         // auction panel docked at the panel bottom
+    /// The top prompt pill is showing and is clickable to roll (it says
+    /// "PRESS SPACE TO ROLL THE DICE" / "...ROLL FOR DOUBLES" in jail).
+    pub roll_pill: bool,
+    /// The exact prompt text, so the click target matches the painted pill.
+    pub roll_text: String,
 }
 
 pub mod ig {
@@ -337,6 +344,18 @@ pub mod ig {
     /// END TURN button: big, bottom centre, clear of every other element.
     pub fn end_btn(w: usize, h: usize) -> (i64, i64, i64, i64) {
         ((w as i64 / 2 - 115), (h as i64 - 84), 230, 52)
+    }
+
+    /// The top prompt pill's rect. Mirrors the draw code in `draw_game_ui`
+    /// (scale-2 font, 6px advance, +36px padding) so the click target lines up
+    /// with what is painted. `text` is the prompt currently shown.
+    pub fn prompt_pill(w: usize, h: usize, text: &str) -> (i64, i64, i64, i64) {
+        let _ = h;
+        let sc = 2i64;
+        let tw = text.len() as i64 * 6 * sc - sc;
+        let pw = tw + 36;
+        let cx = (w as i64 - 340) / 2;
+        (cx - pw / 2, 14, pw, 34)
     }
 
     // ---- trade menu layout (all rects derive from the card) ----
@@ -447,6 +466,12 @@ pub mod ig {
             let (x, y, rw, rh) = go_btn(1, ctx.w, ctx.h);
             if inr(mx, my, x, y, rw, rh) { return IHit::GoMenu; }
             return IHit::None;
+        }
+        // the prompt pill doubles as a ROLL button while it asks for a roll -
+        // checked first so a click on the pill never falls through to the board
+        if ctx.roll_pill {
+            let (x, y, rw, rh) = prompt_pill(ctx.w, ctx.h, &ctx.roll_text);
+            if inr(mx, my, x, y, rw, rh) { return IHit::Roll; }
         }
         if ctx.end {
             let (x, y, rw, rh) = end_btn(ctx.w, ctx.h);

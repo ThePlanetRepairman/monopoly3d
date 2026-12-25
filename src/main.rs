@@ -564,6 +564,7 @@ mod rules_hit_tests {
             trade_await: false, trade_rows: 0, net_popup: false,
             net_panel: false, np_host: false, np_started: false,
             np_active: false, np_humans: 0, rules_menu: true, auc: false,
+            roll_pill: false, roll_text: String::new(),
         };
         for i in 0..ig::RULES_ROWS {
             let (x, y, rw, rh) = ig::rules_row(i, w, h);
@@ -572,6 +573,37 @@ mod rules_hit_tests {
         }
         let (dx, dy, dw, dh) = ig::rules_done(w, h);
         assert_eq!(ig::hit(dx + dw / 2, dy + dh / 2, &c), IHit::RulesDone);
+    }
+
+    /// The top prompt pill doubles as a click-to-roll button. The hit target
+    /// must line up with the painted pill and only answer while it is live.
+    #[test]
+    fn roll_prompt_pill_is_clickable() {
+        use crate::ui::{ig, IHit};
+        let (w, h) = (1024usize, 768usize);
+        let text = "PRESS  SPACE  TO ROLL THE DICE";
+        let (x, y, rw, rh) = ig::prompt_pill(w, h, text);
+        // sanity: the pill sits top-centre over the board, not off-screen
+        assert!(y >= 0 && y + rh <= h as i64, "pill rect {}..{} off screen", y, y + rh);
+        let c_on = crate::ui::HitCtx {
+            w, h, buy: false, buy_rect: (0, 0, 0, 0), end: false,
+            mort: false, mort_rows: 0, bld: false, bld_rows: 0,
+            opt_open: false, game_over: false, trade: false,
+            trade_await: false, trade_rows: 0, net_popup: false,
+            net_panel: false, np_host: false, np_started: false,
+            np_active: false, np_humans: 0, rules_menu: false, auc: false,
+            roll_pill: true, roll_text: text.to_string(),
+        };
+        // centre of the painted pill answers a roll
+        assert_eq!(ig::hit(x + rw / 2, y + rh / 2, &c_on), IHit::Roll);
+        // ...and so does a point near its left edge (whole rect is live)
+        assert_eq!(ig::hit(x + 2, y + rh / 2, &c_on), IHit::Roll);
+        // a click just below the pill is NOT a roll (no overshoot)
+        assert_ne!(ig::hit(x + rw / 2, y + rh + 4, &c_on), IHit::Roll);
+        // when the pill is not a roll button, the same point is inert
+        let mut c_off = c_on.clone();
+        c_off.roll_pill = false;
+        assert_ne!(ig::hit(x + rw / 2, y + rh / 2, &c_off), IHit::Roll);
     }
 }
 
