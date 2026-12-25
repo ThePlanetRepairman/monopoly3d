@@ -131,6 +131,24 @@ type the server address in the NETWORK menu.
 
 Firewall: open ONLY the server port, e.g. `ufw allow 7777/tcp`.
 
+### Building from source
+
+`cargo build --release` works straight from a fresh clone - the generated
+browser client (`src/www/gen/monopoly3d_web.js` and `..._bg.wasm`) is
+committed, so the server embeds a fully working browser client with no
+extra tools. The desktop client and the server need nothing but a Rust
+toolchain (rustup).
+
+To rebuild the browser client yourself after changing `webclient/`:
+
+1. `rustup target add wasm32-unknown-unknown`
+2. `cargo install wasm-bindgen-cli@0.2.100` - the CLI version must match
+   the `wasm-bindgen` crate pinned in `webclient/Cargo.toml`, otherwise
+   wasm-bindgen refuses to run ("bindgen format" schema error).
+3. `./build_web.sh` - builds, stages and (if `wasm-opt` from binaryen is
+   installed) shrinks the client. Then rebuild the server to embed it:
+   `cargo build --release`.
+
 ## Security model (why players cannot cheat)
 
 * ALL game state lives on the server. Clients receive read-only snapshots.

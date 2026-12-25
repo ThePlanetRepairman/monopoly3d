@@ -2,7 +2,11 @@
 *.raw
 /backup/
 /shots/
-src/www/gen/
+# the two real web-client artefacts are COMMITTED so a fresh clone
+# builds out of the box; everything else in gen/ is build noise
+src/www/gen/*
+!src/www/gen/monopoly3d_web.js
+!src/www/gen/monopoly3d_web_bg.wasm
 webclient/target/
 /rules_*.png
 dist/
