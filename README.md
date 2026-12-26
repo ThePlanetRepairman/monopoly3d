@@ -7,6 +7,29 @@ a web browser** - no install needed for your players.
 Play solo against the computer, hotseat with friends on one keyboard, or host
 a table on your LAN / over the internet and let anyone join from a browser.
 
+## ⬇️ Grab & play — pre-compiled binaries
+
+No Rust toolchain, no build step. Download, `chmod +x <file>`, run:
+
+* **[monopoly3d-x86_64-linux-v0.8.4](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.4/monopoly3d-x86_64-linux-v0.8.4)** (~54 MB) —
+  the game client for x86-64 Linux (Intel or AMD). Solo vs the computer,
+  hotseat, or join any server.
+* **[monopoly3d-server-x86_64-linux-v0.8.4](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.4/monopoly3d-server-x86_64-linux-v0.8.4)** (~20 MB) —
+  the dedicated server for x86-64 Linux. Hosts online games **and serves
+  the whole browser client**: players just open
+  `http://your-machine:7777/` — zero install for them.
+* **[monopoly3d-server-aarch64-linux-v0.8.4](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.4/monopoly3d-server-aarch64-linux-v0.8.4)** (~19 MB) —
+  the same server for ARM64 Linux (Raspberry Pi 4/5 with 64-bit OS, ARM
+  cloud instances, ...).
+
+Why so large? The client embeds the four language board textures at compile
+time; the server embeds the entire browser client. Both are stripped and
+self-contained — no libraries to install.
+
+Every version ever built stays on the
+[releases page](https://github.com/ThePlanetRepairman/monopoly3d/releases);
+the top one is always the newest.
+
 ## How the browser client works
 
 The dedicated server speaks two protocols on **one port**:
@@ -41,17 +64,29 @@ shoutbox - it shares every line of game code with the native client.
 ## House rules (local AND networked)
 
 The RULES button (start menu, network settings, and lobby) edits the same
-struct in both modes. In a network game the host's choices travel with the
-room, every client sees them, and the server enforces them once play starts:
+rules in both modes. In a network game the host's choices travel with the
+room, every client sees them, and the server enforces them once play
+starts. The defaults follow official Monopoly; each toggle is a classic
+house rule a table can agree on:
 
-* **Auctions** - officially declined lots go to auction (official rule)
-* **Extra $200 on GO** - landing exactly on GO pays twice
-* **Unlimited housing** - ignore the bank's 32 houses / 12 hotels
-* **Uneven building** - skip the official even-build rule
-* **Free parking landing** - three house-rule flavours, cycled with one
-  click: *tax pot* (default: fines and fees collect in the middle of the
-  board and FREE PARKING pays out the pot), *official* (nothing happens),
-  or *bank $200* (a fixed payout from the bank)
+* **Auctions** *(on — official rule)* — a property the landing player
+  declines to buy goes to auction. Everyone at the table may bid, including
+  the player who declined.
+* **Extra $200 on GO** *(off)* — passing GO pays $200 as usual; with this
+  house rule, landing **exactly** on GO pays an extra $200 on top.
+* **Unlimited housing** *(off)* — officially the bank runs out of buildings
+  (32 houses, 12 hotels). This removes the shortage: you can build as long
+  as you have the cash.
+* **Uneven building** *(off)* — officially, buildings in a colour group
+  must stay even (no lot may differ by more than one house/hotel from its
+  neighbours). This switch lifts that restriction.
+* **Free parking landing** *(default: tax pot)* — what landing on FREE
+  PARKING actually means. Three flavours, cycled with one click:
+  * **Tax pot** *(default)* — every tax, jail fine and card fee is not paid
+    to the bank but drops into a pot in the middle of the board; the first
+    player to land on FREE PARKING collects the whole pot.
+  * **Official** — nothing happens; FREE PARKING is just a safe corner.
+  * **Bank $200** — the bank pays the landing player a flat $200.
 
 ## Public server directory
 
@@ -184,15 +219,21 @@ use the shoutbox and join a game as a player. That is fine among friends; for
 anything wider, put it behind a TLS reverse proxy or a VPN/tunnel (Tailscale,
 WireGuard, ngrok, ...) and expose only that.
 
-## Game rules notes
+## Game rule notes
 
-* Standard Monopoly: buy, pay rent, jail, Community Chest / Chance cards,
-  houses & hotels with the even-build rule.
-* **Sudden death**: without trading, a 2-player game where all property is
-  split can circulate rent forever. Classic house rule keeps it finite:
-  after 500 turns the wealthiest player (cash + property value) wins.
-* The AI builds houses when it holds a monopoly, and pays the $50 jail
-  fee when rich or in the late game.
+* Standard Monopoly: buy properties, pay rent, jail, Community Chest /
+  Chance cards, houses & hotels with the official even-build rule.
+* **Sudden death**: in a 2-player game without trading, a board where all
+  property is split between the two sides can circulate rent forever. To
+  keep games finite, after 500 turns the wealthiest player at the table
+  (cash + property value) wins.
+* **The computer players**: the AI buys properties it can afford while
+  keeping a cash reserve, values completing a colour group, and bids in
+  auctions up to roughly one and a half times a property's price. As soon
+  as it owns a full colour group it starts building houses. In jail it
+  rolls for doubles first; once it is flush (over $300) or the game has
+  passed turn 60, it pays the $50 fine (or plays a Get Out of Jail Free
+  card) instead of waiting.
 
 ## Deterministic games (for testing)
 
@@ -221,18 +262,3 @@ game-over, and shuts everything down.
   WebSocket backend; `./build_web.sh` stages it into `src/www/gen` so the
   server binary carries it
 
-## Pre-compiled binaries (x86-64 Linux)
-
-Ready-made client and server for v0.8.0 are attached to the
-[v0.8.0 release](../../releases/tag/v0.8.0):
-
-- `monopoly3d-x86_64-linux-v0.8.0` - the game/client (~54 MB)
-- `monopoly3d-server-x86_64-linux-v0.8.0` - dedicated server + browser
-  client (~20 MB; listens on port 7777, serves http://host:7777/, includes
-  the public-directory agent and the `--setup` wizard)
-
-After downloading, make them executable with `chmod +x <file>` and run. They
-work on any modern x86-64 CPU (Intel or AMD, including Ryzen). The client is
-large because the four language board textures are embedded in the binary at
-compile time; the server is large because the whole browser client is
-embedded in it.
