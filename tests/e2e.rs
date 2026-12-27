@@ -149,7 +149,7 @@ async fn full_game_over_websocket() {
                                 let build_space = (0..40usize).find(|&s| game.can_build(0, s) && game.players[0].cash >= BOARD[s].house_cost);
                                 let msg = if let Some(s) = build_space {
                                     C2S::Act { a: "build".into(), space: Some(s) }
-                                } else if pl.in_jail && (pl.cash >= 50 || pl.jail_cards > 0) {
+                                } else if pl.in_jail && (pl.cash >= 50 || game.jail_cards(0) > 0) {
                                     C2S::Act { a: "jail".into(), space: None }
                                 } else if game.awaiting_end {
                                     C2S::Act { a: "end".into(), space: None }
@@ -184,7 +184,7 @@ async fn full_game_over_websocket() {
                                 let build_space = (0..40usize).find(|&s| game.can_build(1, s) && game.players[1].cash >= BOARD[s].house_cost);
                                 let msg = if let Some(s) = build_space {
                                     C2S::Act { a: "build".into(), space: Some(s) }
-                                } else if pl.in_jail && (pl.cash >= 50 || pl.jail_cards > 0) {
+                                } else if pl.in_jail && (pl.cash >= 50 || game.jail_cards(0) > 0) {
                                     C2S::Act { a: "jail".into(), space: None }
                                 } else if game.awaiting_end {
                                     C2S::Act { a: "end".into(), space: None }

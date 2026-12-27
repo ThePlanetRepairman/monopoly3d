@@ -233,6 +233,7 @@ pub enum IHit {
     GoMenu,            // game over: main menu
     TradeChip(bool, usize), // trade menu: toggle prop (col, row index)
     TradeCash(usize, i32), // trade menu: (0=out,1=in, -1/+/step)
+    TradeJail(usize, i32), // trade menu: (0=give,1=get) jail-card stepper
     TradeTgt(i32),     // trade menu: cycle partner
     TradePropose,      // trade menu: PROPOSE
     EndTurn,           // END TURN button (after the move resolved)
@@ -243,8 +244,10 @@ pub enum IHit {
     NetPanel(NetPanelAction), // lobby panel buttons
     RulesRow(usize),    // house-rules menu: toggle row 0..2
     RulesDone,          // house-rules menu: DONE
-    BldPlus(usize),     // build menu: build a house/hotel on row
-    BldSell(usize),     // build menu: sell a building from row
+    BldPlus(usize),     // build menu: build a house/hotel on row (visible index)
+    BldSell(usize),     // build menu: sell a building from row (visible index)
+    BldUp,              // build menu: scroll list up
+    BldDown,            // build menu: scroll list down
     BldClose,           // build menu: CLOSE
     AucBid(u32),        // auction panel: bid +amount
     AucPass,            // auction panel: pass out
@@ -363,7 +366,8 @@ pub mod ig {
     pub fn trade_card(w: usize, h: usize, rows: usize) -> (i64, i64, i64, i64) {
         let vis = rows.min(TRADE_MAX_ROWS);
         let cw = 680;
-        let ch = 236 + vis as i64 * 26;
+        // +30 vs the old height: room for the jail-card stepper row
+        let ch = 266 + vis as i64 * 26;
         ((w as i64 - 340) / 2 - cw / 2, (h as i64 - ch) / 2 - 10, cw, ch)
     }
     /// partner-cycle arrows flanking the subtitle line
@@ -386,10 +390,19 @@ pub mod ig {
         let bx = if plus { cx + 36 } else { cx };
         (bx, cy, 32, 24)
     }
+    /// Get Out of Jail Free steppers, one row below the cash buttons;
+    /// side 0 = cards you give, side 1 = cards you request
+    pub fn trade_jail_btn(w: usize, h: usize, rows: usize, side: usize, plus: bool) -> (i64, i64, i64, i64) {
+        let (x, y, _, _) = trade_card(w, h, rows);
+        let jy = y + 100 + rows.min(TRADE_MAX_ROWS) as i64 * 26 + 40;
+        let cx = if side == 0 { x + 236 } else { x + 568 };
+        let bx = if plus { cx + 36 } else { cx };
+        (bx, jy, 32, 24)
+    }
     /// main buttons: setup = PROPOSE / CANCEL; await = ACCEPT / REJECT
     pub fn trade_btn(w: usize, h: usize, rows: usize, which: usize) -> (i64, i64, i64, i64) {
         let (x, y, rw, _) = trade_card(w, h, rows);
-        let by = y + 100 + rows.min(TRADE_MAX_ROWS) as i64 * 26 + 48;
+        let by = y + 100 + rows.min(TRADE_MAX_ROWS) as i64 * 26 + 78;
         if which == 0 { (x + rw / 2 - 226, by, 210, 44) } else { (x + rw / 2 + 16, by, 180, 44) }
     }
 
@@ -411,6 +424,12 @@ pub mod ig {
     pub fn bld_close(w: usize, h: usize, rows: usize) -> (i64, i64, i64, i64) {
         let (x, y, rw, rh) = bld_card(w, h, rows);
         (x + rw - 116, y + rh - 44, 100, 30)
+    }
+    /// list scroll buttons under the rows; which 0 = up, 1 = down
+    pub fn bld_scrollbtn(w: usize, h: usize, rows: usize, which: usize) -> (i64, i64, i64, i64) {
+        let (x, y, rw, _) = bld_card(w, h, rows);
+        let by = y + 62 + BLD_MAX_ROWS as i64 * 34 + 2;
+        if which == 0 { (x + rw - 132, by, 52, 26) } else { (x + rw - 72, by, 52, 26) }
     }
 
     pub fn mort_card(w: usize, _h: usize, rows: usize) -> (i64, i64, i64, i64) {
@@ -505,6 +524,17 @@ pub mod ig {
                 if inr(mx, my, plus.0, plus.1, plus.2, plus.3) { return IHit::BldPlus(i); }
                 if inr(mx, my, sell.0, sell.1, sell.2, sell.3) { return IHit::BldSell(i); }
             }
+            // scroll buttons only exist when the list actually overflows;
+            // guarding here avoids phantom clicks on the empty space below
+            // a short list
+            if ctx.bld_rows > BLD_MAX_ROWS {
+                for which in 0..2 {
+                    let (bx, by, bw, bh) = bld_scrollbtn(ctx.w, ctx.h, ctx.bld_rows, which);
+                    if inr(mx, my, bx, by, bw, bh) {
+                        return if which == 0 { IHit::BldUp } else { IHit::BldDown };
+                    }
+                }
+            }
             let (cx, cy, cw, ch) = bld_close(ctx.w, ctx.h, ctx.bld_rows);
             if inr(mx, my, cx, cy, cw, ch) { return IHit::BldClose; }
             return IHit::None;
@@ -540,6 +570,10 @@ pub mod ig {
                 if inr(mx, my, x, y, rw, rh) { return IHit::TradeCash(side, -1); }
                 let (x, y, rw, rh) = trade_cash_btn(ctx.w, ctx.h, rows, side, true);
                 if inr(mx, my, x, y, rw, rh) { return IHit::TradeCash(side, 1); }
+                let (x, y, rw, rh) = trade_jail_btn(ctx.w, ctx.h, rows, side, false);
+                if inr(mx, my, x, y, rw, rh) { return IHit::TradeJail(side, -1); }
+                let (x, y, rw, rh) = trade_jail_btn(ctx.w, ctx.h, rows, side, true);
+                if inr(mx, my, x, y, rw, rh) { return IHit::TradeJail(side, 1); }
             }
             let (x, y, rw, rh) = trade_tgt(ctx.w, ctx.h, rows, -1);
             if inr(mx, my, x, y, rw, rh) { return IHit::TradeTgt(-1); }
@@ -755,6 +789,290 @@ pub fn draw_setup(
         "MOUSE OR ARROWS TO CHOOSE - ENTER STARTS", 1, rgb(130, 145, 175));
 }
 
+// ================= property deeds (stacked title-deed cards) =================
+
+/// Sort key for the deed stack: the eight colour groups in board order,
+/// then railroads, then utilities.
+fn deed_rank(i: usize) -> u8 {
+    use crate::game::{Group, TileKind};
+    let t = &crate::game::BOARD[i];
+    match t.group {
+        Some(Group::Brown) => 0,
+        Some(Group::LightBlue) => 1,
+        Some(Group::Pink) => 2,
+        Some(Group::Orange) => 3,
+        Some(Group::Red) => 4,
+        Some(Group::Yellow) => 5,
+        Some(Group::Green) => 6,
+        Some(Group::DarkBlue) => 7,
+        None => match t.kind {
+            TileKind::Railroad => 8,
+            TileKind::Utility => 9,
+            _ => 10,
+        },
+    }
+}
+
+/// Band colour of a deed: the group colour, or grey/silver for railroads and
+/// utilities; darkened when mortgaged. Returns the tuple for luminance checks.
+fn deed_band(space: usize, g: &Game) -> (u8, u8, u8) {
+    use crate::game::TileKind;
+    let t = &crate::game::BOARD[space];
+    let c = match t.kind {
+        TileKind::Property => t.group.map(|gr| gr.color()).unwrap_or((150, 150, 155)),
+        TileKind::Railroad => (104, 110, 122),
+        TileKind::Utility => (168, 178, 190),
+        _ => (140, 145, 155),
+    };
+    if g.mortgaged[space] {
+        (c.0 / 2 + 10, c.1 / 2 + 10, c.2 / 2 + 12)
+    } else {
+        c
+    }
+}
+
+/// One mini title-deed card for the fixed-slot grid, no text: cream card
+/// edge, group-colour band on top (official deed proportions kept by the
+/// caller), owner tick (only where several owners share a slot) + house
+/// pips / hotel bar / mortgage mark in the cream body. The colour is the
+/// identity; at grid size the fine print is unreadable by design.
+fn deed_mini(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, wd: i64, ht: i64,
+             space: usize, g: &Game, tick: bool) {
+    use crate::game::TileKind;
+    let band = deed_band(space, g);
+    let bc = rgb(band.0, band.1, band.2);
+    let bh = (ht * 2) / 5;
+    let small = wd < 50;
+    // cream card edge with the colour band inset 1px into it
+    gloss_rect(fb, w, h, x, y, wd, ht, 3,
+        rgb(238, 236, 228), rgb(214, 211, 200), rgb(22, 24, 32));
+    fill_rect(fb, w, h, x + 1, y + 1, wd - 2, bh, mix(bc, rgb(255, 255, 255), 0.10));
+    // owner tick: 3px bar on the left of the cream body
+    if tick {
+        let o = g.owner[space].unwrap();
+        let oc = g.players[o].color;
+        fill_rect(fb, w, h, x + 3, y + bh + 3, 3, (ht - bh - 6).max(3),
+            rgb(oc.0, oc.1, oc.2));
+    }
+    let cyb = y + bh + (ht - bh) / 2;
+    // houses / hotel / mortgage on the right of the body
+    if g.mortgaged[space] {
+        let m = if small { 4 } else { 5 };
+        fill_rect(fb, w, h, x + wd - m - 4, cyb - m / 2, m, m, rgb(255, 120, 100));
+    } else {
+        let hs = g.houses[space];
+        if hs == 4 {
+            let bw = if small { (wd - 10).max(10) } else { 18 };
+            fill_rect(fb, w, h, x + wd - bw - 4, cyb - 2, bw, 4, rgb(205, 32, 32));
+        } else {
+            let step = if small { 5 } else { 6 };
+            let ps = if small { 3 } else { 4 };
+            let mut px = x + wd - 4;
+            for _ in 0..hs {
+                px -= step;
+                fill_rect(fb, w, h, px, cyb - ps / 2, ps, ps, rgb(30, 165, 72));
+            }
+        }
+    }
+    // railroads get two dark rails, utilities a pale blue pipe mark
+    match crate::game::BOARD[space].kind {
+        TileKind::Railroad => {
+            let rw = if small { (wd - 12).max(12) } else { 20 };
+            fill_rect(fb, w, h, x + wd - rw - 4, cyb - 3, rw, 2, rgb(88, 94, 106));
+            fill_rect(fb, w, h, x + wd - rw - 4, cyb + 2, rw, 2, rgb(88, 94, 106));
+        }
+        TileKind::Utility => {
+            let rw = if small { (wd - 12).max(12) } else { 20 };
+            fill_rect(fb, w, h, x + wd - rw - 4, cyb - 1, rw, 3, rgb(120, 150, 190));
+        }
+        _ => {}
+    }
+}
+
+/// The current player's own deeds, right below their player card: one row of
+/// eight fixed group columns, then the four railroads centred, then the two
+/// utilities and his kept Get Out of Jail Free cards. Cards keep the official
+/// 2:3 deed proportions; every fixed slot keeps its faint outline until owned.
+pub fn draw_deed_grid(fb: &mut [u32], w: usize, h: usize, ix: i64, iw: i64, mut y: i64,
+                      g: &Game, owner: usize, maxh: i64) -> i64 {
+    use crate::game::TileKind;
+    y += 2;
+    fill_rect(fb, w, h, ix, y, iw, 2, rgb(70, 90, 130));
+    y += 8;
+    text_shadow(fb, w, h, ix, y, &format!("{}'S DEEDS:", g.players[owner].name), 1, rgb(150, 165, 195));
+    y += 13;
+    let gap = 4i64;
+    let pile = 3i64;
+    // three card rows + label + row gaps must fit `maxh`
+    let cw_w = (iw - 7 * gap) / 8;
+    let ch = (((maxh - 39) / 3).min(cw_w * 3 / 2)).clamp(24, 51);
+    let cw = ch * 2 / 3;
+    let block4 = 4 * cw + 3 * gap;
+    let ox = ix + (iw - block4) / 2;
+    // eight group columns
+    for col in 0..8i64 {
+        let owned: Vec<usize> = (0..40)
+            .filter(|&s| g.owner[s] == Some(owner) && crate::game::BOARD[s].group.is_some()
+                && deed_rank(s) as i64 == col)
+            .collect();
+        let x = ix + col * (cw + gap);
+        if owned.is_empty() {
+            slot_rect(fb, w, h, x, y, cw, ch);
+        }
+        for j in (0..owned.len()).rev() {
+            deed_mini(fb, w, h, x + j as i64 * pile, y + j as i64 * pile, cw, ch, owned[j], g, false);
+        }
+    }
+    y += ch + 2 * pile + 4;
+    // railroads: four cards centred, space between
+    let rails: Vec<usize> = (0..40)
+        .filter(|&s| g.owner[s] == Some(owner) && crate::game::BOARD[s].kind == TileKind::Railroad)
+        .collect();
+    for k in 0..4i64 {
+        let x = ox + k * (cw + gap);
+        match rails.get(k as usize) {
+            Some(&s) => deed_mini(fb, w, h, x, y, cw, ch, s, g, false),
+            None => slot_rect(fb, w, h, x, y, cw, ch),
+        }
+    }
+    y += ch + 4;
+    // utilities, then the kept Get Out of Jail Free cards
+    let utils: Vec<usize> = (0..40)
+        .filter(|&s| g.owner[s] == Some(owner) && crate::game::BOARD[s].kind == TileKind::Utility)
+        .collect();
+    let held: Vec<usize> = (0..2).filter(|&k| g.jail_holders[k] == Some(owner)).collect();
+    for k in 0..4i64 {
+        let x = ox + k * (cw + gap);
+        match k {
+            0 | 1 => match utils.get(k as usize) {
+                Some(&s) => deed_mini(fb, w, h, x, y, cw, ch, s, g, false),
+                None => slot_rect(fb, w, h, x, y, cw, ch),
+            },
+            _ => {
+                if held.get((k - 2) as usize).is_some() {
+                    jail_free_card(fb, w, h, x, y, cw, ch, g.players[owner].color);
+                } else {
+                    slot_rect(fb, w, h, x, y, cw, ch);
+                }
+            }
+        }
+    }
+    y + ch + 6
+}
+
+/// The big readable title deed, centre screen: shown for one second when the
+/// current player lands on an unowned buyable space. Official layout: colour
+/// band with the property name, the rent table, building cost, value and
+/// mortgage value. Currency follows the game language.
+pub fn draw_deed_popup(fb: &mut [u32], w: usize, h: usize, g: &Game, space: usize) {
+    use crate::game::TileKind;
+    let t = &crate::game::BOARD[space];
+    let cw = 252i64;
+    // content-driven height: band + rent table + gaps + padding, so the card
+    // never carries a big empty belly
+    let (nlines, gaps) = match t.kind {
+        TileKind::Property => (9i64, 16i64),
+        TileKind::Railroad => (6i64, 8i64),
+        TileKind::Utility => (4i64, 8i64),
+        _ => (2i64, 0i64),
+    };
+    let bh = 78i64;
+    let chh = 8 + bh + 20 + nlines * 16 + gaps + 30
+        + if g.mortgaged[space] { 36 } else { 0 };
+    let x = (w as i64 - cw) / 2;
+    let y = (h as i64 - chh) / 2;
+    // soft drop shadow
+    for s in (1..=10).rev() {
+        gloss_rect(fb, w, h, x - s, y - s + 4, cw + 2 * s, chh + 2 * s, 10 + s,
+            rgb(0, 0, 0), rgb(0, 0, 0), rgb(0, 0, 0));
+    }
+    gloss_rect(fb, w, h, x, y, cw, chh, 8,
+        rgb(246, 244, 238), rgb(226, 223, 212), rgb(28, 30, 38));
+    let band = match t.kind {
+        TileKind::Property => t.group.map(|gr| gr.color()).unwrap_or((150, 150, 155)),
+        TileKind::Railroad => (66, 68, 76),
+        TileKind::Utility => (168, 178, 190),
+        _ => (140, 145, 155),
+    };
+    fill_rect(fb, w, h, x + 4, y + 4, cw - 8, bh, rgb(band.0, band.1, band.2));
+    fill_rect(fb, w, h, x + 4, y + 4 + bh - 2, cw - 8, 2,
+        mix(rgb(band.0, band.1, band.2), rgb(0, 0, 0), 0.35));
+    let name_col = if t.kind == TileKind::Utility { rgb(30, 34, 44) } else { rgb(250, 250, 248) };
+    let sc = if (t.name.len() as i64) * 12 <= cw - 28 { 2 } else { 1 };
+    text_center_shadow(fb, w, h, x + cw / 2, y + (bh - 8 * sc as i64) / 2, &t.name, sc, name_col);
+    // rent table + value lines
+    let cur = g.language.cur();
+    let mut ly = y + bh + 20;
+    let mut line = |ly: &mut i64, s: &str| {
+        text_shadow(fb, w, h, x + 24, *ly, s, 1, rgb(44, 46, 54));
+        *ly += 16;
+    };
+    match t.kind {
+        TileKind::Property => {
+            line(&mut ly, &format!("{:<14}{}{}", "RENT", cur, t.rents[0]));
+            for k in 1..=4 {
+                line(&mut ly, &format!("{:<14}{}{}", format!("{} {}", k, if k == 1 { "HOUSE" } else { "HOUSES" }),
+                    cur, t.rents[k]));
+            }
+            line(&mut ly, &format!("{:<14}{}{}", "HOTEL", cur, t.rents[5]));
+            ly += 8;
+            line(&mut ly, &format!("{:<14}{}{} EACH", "HOUSE COST", cur, t.house_cost));
+            ly += 8;
+            line(&mut ly, &format!("{:<14}{}{}", "VALUE", cur, t.price));
+            line(&mut ly, &format!("{:<14}{}{}", "MORTGAGE", cur, t.price / 2));
+        }
+        TileKind::Railroad => {
+            for (k, r) in [25u32, 50, 100, 200].iter().enumerate() {
+                line(&mut ly, &format!("{:<14}{}{}", format!("{} R.R.", k + 1), cur, r));
+            }
+            ly += 8;
+            line(&mut ly, &format!("{:<14}{}200", "VALUE", cur));
+            line(&mut ly, &format!("{:<14}{}100", "MORTGAGE", cur));
+        }
+        TileKind::Utility => {
+            line(&mut ly, "RENT: 4 x DICE THROW");
+            line(&mut ly, "BOTH UTILITIES: 10 x DICE");
+            ly += 8;
+            line(&mut ly, &format!("{:<14}{}{}", "VALUE", cur, t.price));
+            line(&mut ly, &format!("{:<14}{}{}", "MORTGAGE", cur, t.price / 2));
+        }
+        _ => {}
+    }
+    if g.mortgaged[space] {
+        text_center_shadow(fb, w, h, x + cw / 2, y + chh - 32, "MORTGAGED", 2, rgb(200, 60, 50));
+    }
+}
+
+/// One kept "Get Out of Jail Free" card: cream card edge, band in the
+/// holder's colour with three cream jail-window bars, so card and holder
+/// read at a glance without text.
+fn jail_free_card(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, wd: i64, ht: i64,
+                  holder: (u8, u8, u8)) {
+    let hc = rgb(holder.0, holder.1, holder.2);
+    let bh = (ht * 2) / 5;
+    gloss_rect(fb, w, h, x, y, wd, ht, 3,
+        rgb(238, 236, 228), rgb(214, 211, 200), rgb(22, 24, 32));
+    fill_rect(fb, w, h, x + 1, y + 1, wd - 2, bh, mix(hc, rgb(255, 255, 255), 0.10));
+    // jail window: three cream bars on the band
+    let bw = 3;
+    let gapw = (wd - 2 - 3 * bw) / 4;
+    for k in 0..3 {
+        let bx = x + 1 + gapw * (k + 1) + bw * k;
+        fill_rect(fb, w, h, bx, y + 3, bw, (bh - 4).max(2), rgb(240, 238, 230));
+    }
+}
+
+/// Empty deed slot: faint outline so every fixed spot keeps its place from
+/// the first turn, before anything in it is bought.
+fn slot_rect(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, wd: i64, ht: i64) {
+    let e = rgb(48, 58, 84);
+    fill_rect(fb, w, h, x, y, wd, ht, rgb(22, 28, 46));
+    fill_rect(fb, w, h, x, y, wd, 1, e);
+    fill_rect(fb, w, h, x, y + ht - 1, wd, 1, e);
+    fill_rect(fb, w, h, x, y, 1, ht, e);
+    fill_rect(fb, w, h, x + wd - 1, y, 1, ht, e);
+}
+
 // ================= property chips (small colored images, no street names) ==
 
 /// Small glossy chip for one owned property: group color fill, owner-colored
@@ -770,20 +1088,26 @@ fn prop_chip(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, space: usize,
         _ => (140, 145, 155),
     };
     let base = if mortgaged { mix(rgb(base.0, base.1, base.2), rgb(28, 30, 40), 0.62) } else { rgb(base.0, base.1, base.2) };
-    gloss_rect(fb, w, h, x, y, 16, 16, 3,
-        mix(base, rgb(255, 255, 255), 0.30), mix(base, rgb(0, 0, 0), 0.28),
-        rgb(owner.0, owner.1, owner.2));
+    // Flat 20x20 chip filled with the EXACT printed colour of the group band
+    // (no gloss gradient - the old chip mixed in white/black, so it never
+    // matched the board), with a 2px owner-colour border on top.
+    fill_rect(fb, w, h, x, y, 20, 20, base);
+    let ob = rgb(owner.0, owner.1, owner.2);
+    fill_rect(fb, w, h, x, y, 20, 2, ob);
+    fill_rect(fb, w, h, x, y + 18, 20, 2, ob);
+    fill_rect(fb, w, h, x, y, 2, 20, ob);
+    fill_rect(fb, w, h, x + 18, y, 2, 20, ob);
     if mortgaged {
         // tiny white M so a mortgage is visible even on dark chips
-        text_center_shadow(fb, w, h, x + 8, y + 4, "M", 1, rgb(240, 240, 245));
+        text_center_shadow(fb, w, h, x + 10, y + 6, "M", 1, rgb(240, 240, 245));
     }
     match houses {
         1..=3 => {
             for k in 0..houses as i64 {
-                fill_rect(fb, w, h, x + 2 + k * 4, y + 1, 3, 3, rgb(40, 210, 90));
+                fill_rect(fb, w, h, x + 3 + k * 5, y + 13, 4, 4, rgb(40, 210, 90));
             }
         }
-        4 => fill_rect(fb, w, h, x + 2, y + 11, 12, 4, rgb(235, 60, 55)),
+        4 => fill_rect(fb, w, h, x + 3, y + 12, 14, 5, rgb(235, 60, 55)),
         _ => {}
     }
 }
@@ -842,13 +1166,12 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
         text_shadow(fb, w, h, px + pw - 10 - pot.len() as i64 * 6, py + 18, &pot, 1, rgb(250, 210, 90));
     }
 
-    // ---- player cards with owned-property chips ----
+    // ---- player cards (compact: name / cash / tags; owned properties get
+    // their own stacked deed section below) ----
     let mut y = py + 56;
     for (i, p) in g.players.iter().enumerate() {
         let curp = i == g.current && g.phase != Phase::GameOver;
-        let props = g.player_props(i);
-        let chip_rows = if props.is_empty() { 0 } else { (props.len() + 15) / 16 };
-        let chh = 46 + chip_rows as i64 * 20;
+        let chh = 42;
         let (top, bot) = if curp { (rgb(52, 70, 112), rgb(26, 36, 62)) } else { (rgb(28, 38, 62), rgb(14, 19, 34)) };
         gloss_rect(fb, w, h, ix, y, iw, chh, 10, top, bot, if curp { GOLD } else { rgb(70, 90, 130) });
 
@@ -893,18 +1216,17 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
                     fill_rect(fb, w, h, ix + iw - 6 - k, ay + k - 3, 1, 7 - 2 * k, GOLD);
                 }
             }
-            // owned property chips (small colored images, no street names)
-            for (k, &s) in props.iter().enumerate() {
-                let col = k % 16;
-                let row = k / 16;
-                prop_chip(fb, w, h, ix + 10 + col as i64 * 19, y + 32 + row as i64 * 20,
-                    s, c, g.mortgaged[s], g.houses[s]);
-            }
         } else {
             text_shadow(fb, w, h, ix + 44, y + 12, &format!("{} - BANKRUPT", p.name), 1, rgb(150, 100, 100));
         }
         y += chh + 6;
+        // the current player's own deeds sit right below their card
+        if i == g.current && g.phase != Phase::GameOver {
+            let maxh = (py + ph - 12 - 68 - 96) - y;
+            y = draw_deed_grid(fb, w, h, ix, iw, y, g, i, maxh);
+        }
     }
+
 
     // ---- current space ----
     y += 2;
@@ -1269,9 +1591,12 @@ pub fn draw_options_menu(fb: &mut [u32], w: usize, h: usize, st: &OptState, ihit
 /// Build / sell menu (key B): one row per owned property in a complete
 /// colour group, with a build and a sell button each. Enabled states come
 /// straight from the engine, so the picture never lies about what is legal.
-pub fn draw_build_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, ihit: IHit) {
+pub fn draw_build_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, ihit: IHit, scroll: usize) {
     let p = g.current;
     let spaces = g.build_menu_spaces(p);
+    // clamp in case the list shrank (property sold/mortgaged) since the
+    // scroll offset was chosen
+    let scroll = scroll.min(spaces.len().saturating_sub(ig::BLD_MAX_ROWS));
     let (x, y, rw, rh) = ig::bld_card(w, h, spaces.len());
     menu_card(fb, w, h, x, y, rw, rh, "BUILD / SELL", 2);
     text_center_shadow(fb, w, h, x + rw / 2, y + 38,
@@ -1281,12 +1606,12 @@ pub fn draw_build_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, ihit: IHit)
         text_center_shadow(fb, w, h, x + rw / 2, y + 70,
             "NO COMPLETE COLOUR GROUP YET", 2, rgb(160, 170, 195));
     }
-    for (k, &s) in spaces.iter().enumerate().take(ig::BLD_MAX_ROWS) {
-        let (row, plus, sell) = ig::bld_rects(k, w, h, spaces.len());
+    for (k, &s) in spaces.iter().enumerate().skip(scroll).take(ig::BLD_MAX_ROWS) {
+        let (row, plus, sell) = ig::bld_rects(k - scroll, w, h, spaces.len());
         let t = &crate::game::BOARD[s];
         gloss_rect(fb, w, h, row.0, row.1, row.2, row.3, 5,
             rgb(30, 38, 60), rgb(22, 28, 46), rgb(80, 95, 130));
-        prop_chip(fb, w, h, row.0 + 4, row.1 + 3, s, g.players[p].color, g.mortgaged[s], g.houses[s]);
+        prop_chip(fb, w, h, row.0 + 4, row.1 + 5, s, g.players[p].color, g.mortgaged[s], g.houses[s]);
         text_shadow(fb, w, h, row.0 + 28, row.1 + 8, t.name, 1, rgb(228, 234, 248));
         let state = match g.houses[s] {
             0 => "-".to_string(),
@@ -1320,8 +1645,33 @@ pub fn draw_build_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, ihit: IHit)
         }
     }
     if spaces.len() > ig::BLD_MAX_ROWS {
-        text_shadow(fb, w, h, x + 16, y + 62 + ig::BLD_MAX_ROWS as i64 * 34 + 6,
-            &format!("... AND {} MORE", spaces.len() - ig::BLD_MAX_ROWS), 1, rgb(140, 152, 175));
+        // scroll row: which slice is showing + up/down buttons (the old
+        // "... AND n MORE" text hid rows the player could never reach)
+        let from = scroll + 1;
+        let to = (scroll + ig::BLD_MAX_ROWS).min(spaces.len());
+        text_shadow(fb, w, h, x + 16, y + 62 + ig::BLD_MAX_ROWS as i64 * 34 + 8,
+            &format!("SHOWING {}-{} OF {}", from, to, spaces.len()), 1, rgb(140, 152, 175));
+        for which in 0..2 {
+            let en = if which == 0 { scroll > 0 } else { scroll + ig::BLD_MAX_ROWS < spaces.len() };
+            let (bx, by, bw, bh) = ig::bld_scrollbtn(w, h, spaces.len(), which);
+            let hov = (which == 0 && ihit == IHit::BldUp) || (which == 1 && ihit == IHit::BldDown);
+            let (top, bot, brd, ac) = if !en {
+                (rgb(40, 46, 62), rgb(30, 35, 48), rgb(70, 78, 96), rgb(105, 112, 130))
+            } else if hov {
+                (rgb(84, 104, 156), rgb(52, 68, 110), rgb(150, 175, 230), rgb(255, 255, 255))
+            } else {
+                (rgb(58, 70, 100), rgb(38, 48, 74), rgb(100, 120, 165), rgb(215, 224, 242))
+            };
+            gloss_rect(fb, w, h, bx, by, bw, bh, 6, top, bot, brd);
+            // triangle arrow drawn from 1px rows (the bitmap font has no
+            // triangle glyphs)
+            let cx = bx + bw / 2;
+            let cy = by + bh / 2 - 2;
+            for i in 0..5i64 {
+                let half = if which == 0 { i } else { 4 - i };
+                fill_rect(fb, w, h, cx - half, cy - 4 + i, 2 * half + 1, 1, ac);
+            }
+        }
     }
     text_shadow(fb, w, h, x + 16, y + rh - 34, &g.bank_supply_line(), 1, rgb(150, 200, 235));
     let (cx, cy, cw, ch) = ig::bld_close(w, h, spaces.len());
@@ -1356,7 +1706,7 @@ pub fn draw_mortgage_panel(fb: &mut [u32], w: usize, h: usize, g: &Game, sel_idx
         if is_sel {
             text_shadow(fb, w, h, rx + 4, ry + 7, ">", 1, GOLD);
         }
-        prop_chip(fb, w, h, rx + 18, ry + 3, s, g.players[p].color, g.mortgaged[s], g.houses[s]);
+        prop_chip(fb, w, h, rx + 18, ry + 2, s, g.players[p].color, g.mortgaged[s], g.houses[s]);
         text_shadow(fb, w, h, rx + 40, ry + 7, t.name, 1, rgb(228, 234, 248));
         // right-aligned value
         let m = g.mortgaged[s];
@@ -1411,6 +1761,10 @@ pub struct TradeView<'a> {
     pub get: &'a [usize],
     pub cash_out: u32,
     pub cash_in: u32,
+    pub give_jail: u32,     // Get Out of Jail Free cards in the offer
+    pub get_jail: u32,
+    pub your_jail: u32,     // cards each side actually holds (stepper clamp)
+    pub their_jail: u32,
     pub your_name: &'a str,
     pub their_name: &'a str,
     pub your_color: (u8, u8, u8),
@@ -1433,10 +1787,13 @@ pub fn draw_trade_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, tv: &TradeV
             text_center_shadow(fb, w, h, x + rw / 2, ly, s, 1, col);
             ly += 16;
         };
-        line(fb, &format!("{} GIVES:  {} + {}{}", tv.your_name,
-            prop_list(tv.your_name, tv.give), tv.cur, tv.cash_out), rgb(170, 220, 180));
-        line(fb, &format!("{} GETS:   {} + {}{}", tv.their_name,
-            prop_list(tv.their_name, tv.get), tv.cur, tv.cash_in), rgb(230, 180, 150));
+        let jail = |n: u32| -> String {
+            if n == 0 { String::new() } else { format!(" + {} JAIL CARD{}", n, if n > 1 { "S" } else { "" }) }
+        };
+        line(fb, &format!("{} GIVES:  {} + {}{}{}", tv.your_name,
+            prop_list(tv.your_name, tv.give), tv.cur, tv.cash_out, jail(tv.give_jail)), rgb(170, 220, 180));
+        line(fb, &format!("{} GETS:   {} + {}{}{}", tv.their_name,
+            prop_list(tv.their_name, tv.get), tv.cur, tv.cash_in, jail(tv.get_jail)), rgb(230, 180, 150));
         let pulse = 0.5 + 0.5 * (t * 2.4).sin();
         for which in 0..2 {
             let (bx, by, bw, bh) = ig::trade_btn(w, h, rows, which);
@@ -1484,7 +1841,7 @@ pub fn draw_trade_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, tv: &TradeV
             let bg = if is_sel { rgb(56, 78, 120) } else if hov { rgb(40, 54, 86) } else { rgb(24, 32, 54) };
             let brd = if is_sel { GOLD } else { rgb(70, 90, 130) };
             gloss_rect(fb, w, h, rx, ry, rwd, 22, 5, bg, mix(bg, rgb(0,0,0), 0.25), brd);
-            prop_chip(fb, w, h, rx + 6, ry + 3, s, owner_col, g.mortgaged[s], g.houses[s]);
+            prop_chip(fb, w, h, rx + 6, ry + 2, s, owner_col, g.mortgaged[s], g.houses[s]);
             let nm: String = crate::game::BOARD[s].name.chars().take(26).collect();
             text_shadow(fb, w, h, rx + 28, ry + 7, &nm, 1, if is_sel { rgb(255, 240, 190) } else { rgb(220, 228, 245) });
             let pr = format!("{}{}", tv.cur, crate::game::BOARD[s].price);
@@ -1514,10 +1871,26 @@ pub fn draw_trade_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, tv: &TradeV
         }
     }
 
-    // ---- offer summary ----
+    // ---- Get Out of Jail Free steppers (kept cards are tradeable) ----
+    text_shadow(fb, w, h, x + 24, cy + 35,
+        &format!("JAIL CARDS: {} / {} HELD", tv.give_jail, tv.your_jail), 1, rgb(220, 228, 245));
+    text_shadow(fb, w, h, x + 356, cy + 35,
+        &format!("JAIL CARDS: {} / {} HELD", tv.get_jail, tv.their_jail), 1, rgb(220, 228, 245));
+    for side in 0..2 {
+        for plus in [false, true] {
+            let (bx, by, bw, bh) = ig::trade_jail_btn(w, h, rows, side, plus);
+            let hov = ihit == IHit::TradeJail(side, if plus { 1 } else { -1 });
+            let label = if plus { "+" } else { "-" };
+            gloss_rect(fb, w, h, bx, by, bw, bh, 6,
+                if hov { rgb(120, 96, 158) } else { rgb(52, 40, 74) }, rgb(26, 20, 40), rgb(150, 130, 200));
+            text_center_shadow(fb, w, h, bx + bw / 2, by + 5, label, 2, rgb(240, 235, 250));
+        }
+    }
+
+    // ---- offer summary (below the buttons, above the footer hint) ----
     let sum = format!("YOUR OFFER: {}{} + {} PROP(S)    THEIRS: {}{} + {} PROP(S)",
         tv.cur, tv.cash_out, tv.give.len(), tv.cur, tv.cash_in, tv.get.len());
-    text_center_shadow(fb, w, h, x + rw / 2, cy + 30, &sum, 1, rgb(160, 175, 205));
+    text_center_shadow(fb, w, h, x + rw / 2, cy + 120, &sum, 1, rgb(160, 175, 205));
 
     // ---- PROPOSE / CANCEL ----
     let pulse = 0.5 + 0.5 * (t * 2.4).sin();

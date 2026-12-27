@@ -72,7 +72,8 @@ pub enum C2S {
     /// A trade proposal to another seat. The server validates the offer with
     /// the same rules as the local game, holds it until the target answers
     /// (AI seats answer instantly) and then applies or drops it.
-    TradePropose { to: usize, give: Vec<usize>, get: Vec<usize>, cash_out: u32, cash_in: u32 },
+    TradePropose { to: usize, give: Vec<usize>, get: Vec<usize>, cash_out: u32, cash_in: u32,
+        #[serde(default)] give_jail: u32, #[serde(default)] get_jail: u32 },
     /// The seated target of a pending offer answers it.
     TradeResp { ok: bool },
     /// The proposer withdraws their pending offer before it is answered.
@@ -167,7 +168,8 @@ pub enum S2C {
     /// A shoutbox message from another player.
     Chat { name: String, msg: String },
     /// An incoming trade offer, unicast to the target seat only.
-    TradeOffer { from: usize, give: Vec<usize>, get: Vec<usize>, cash_out: u32, cash_in: u32 },
+    TradeOffer { from: usize, give: Vec<usize>, get: Vec<usize>, cash_out: u32, cash_in: u32,
+        #[serde(default)] give_jail: u32, #[serde(default)] get_jail: u32 },
     /// How a pending offer ended, or a withdrawal notice. Sent to the
     /// proposer when the offer is answered, and to both sides when the
     /// proposer withdraws (`m` = "WITHDRAWN") or leaves (`m` = "PLAYER

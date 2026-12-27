@@ -7,6 +7,10 @@ pub struct Tri {
     pub v: [[f32; 3]; 3],
     pub color: Rgb,
     pub normal: [f32; 3],
+    /// emissive flag: 1.0 = drawn unlit at full colour (LED / neon / glow
+    /// cores). The software rasterizer has no bloom pass, so glow is faked
+    /// with unlit cores plus stepped falloff halos around them.
+    pub em: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -58,12 +62,73 @@ impl Texture {
         Texture { w, h, data, mips }
     }
 
-    fn sample(&self, lod: f32, u: f32, v: f32) -> u32 {
-        let m = (lod.round() as usize).min(self.mips.len() - 1);
+    fn sample_mip(&self, m: usize, u: f32, v: f32) -> u32 {
         let (mw, mh, d) = &self.mips[m];
         let x = (u * *mw as f32) as usize;
         let y = (v * *mh as f32) as usize;
         d[y.min(mh - 1) * mw + x.min(mw - 1)]
+    }
+
+    /// Bilinear sample WITHIN one mip level. The old nearest-in-mip sampling
+    /// aliased badly: thin printed lines shimmered and broke up as the board
+    /// moved ("lines are very distorted"). Four taps + two lerps per channel.
+    #[inline]
+    fn sample_mip_lin(&self, m: usize, u: f32, v: f32) -> u32 {
+        let (mw, mh, d) = &self.mips[m];
+        let mw = *mw;
+        let mh = *mh;
+        let fw = u * mw as f32 - 0.5;
+        let fh = v * mh as f32 - 0.5;
+        let x0 = fw.floor() as isize;
+        let y0 = fh.floor() as isize;
+        let tx = (fw - x0 as f32) * 256.0;
+        let ty = (fh - y0 as f32) * 256.0;
+        let cx0 = (x0.clamp(0, mw as isize - 1)) as usize;
+        let cx1 = ((x0 + 1).clamp(0, mw as isize - 1)) as usize;
+        let cy0 = (y0.clamp(0, mh as isize - 1)) as usize;
+        let cy1 = ((y0 + 1).clamp(0, mh as isize - 1)) as usize;
+        let p00 = d[cy0 * mw + cx0];
+        let p10 = d[cy0 * mw + cx1];
+        let p01 = d[cy1 * mw + cx0];
+        let p11 = d[cy1 * mw + cx1];
+        let lerp = |a: u32, b: u32, t: f32| -> u32 {
+            let d = ((b as i32 - a as i32) as f32 * t) as i32;
+            (a as i32 + d) as u32
+        };
+        let ti = tx as f32 / 256.0;
+        let tj = ty as f32 / 256.0;
+        let r = lerp(lerp(p00 >> 16 & 0xff, p10 >> 16 & 0xff, ti),
+                     lerp(p01 >> 16 & 0xff, p11 >> 16 & 0xff, ti), tj);
+        let g = lerp(lerp(p00 >> 8 & 0xff, p10 >> 8 & 0xff, ti),
+                     lerp(p01 >> 8 & 0xff, p11 >> 8 & 0xff, ti), tj);
+        let b = lerp(lerp(p00 & 0xff, p10 & 0xff, ti),
+                     lerp(p01 & 0xff, p11 & 0xff, ti), tj);
+        (r << 16) | (g << 8) | b
+    }
+
+    /// Trilinear sample: bilinear within each of the two surrounding mip
+    /// levels, then blend. Nearest-mip sampling made the board print visibly
+    /// soft (one mip step = 2x less detail); blending keeps small printed
+    /// text readable while rotating.
+    fn sample(&self, lod: f32, u: f32, v: f32) -> u32 {
+        let l = lod.max(0.0);
+        let m0 = (l.floor() as usize).min(self.mips.len() - 1);
+        let m1 = (m0 + 1).min(self.mips.len() - 1);
+        let t = l - l.floor();
+        if t < 0.02 || m0 == m1 {
+            return self.sample_mip_lin(m0, u, v);
+        }
+        let a = self.sample_mip_lin(m0, u, v);
+        let b = self.sample_mip_lin(m1, u, v);
+        let ti = (t * 256.0) as i32;
+        let lr = |x: u32, y: u32| {
+            let d = ((y as i32 - x as i32) * ti) >> 8;
+            (x as i32 + d) as u32
+        };
+        let r = lr(a >> 16 & 0xff, b >> 16 & 0xff);
+        let g = lr(a >> 8 & 0xff, b >> 8 & 0xff);
+        let bl = lr(a & 0xff, b & 0xff);
+        (r << 16) | (g << 8) | bl
     }
 }
 
@@ -86,7 +151,15 @@ impl Scene {
     }
 
     fn push(&mut self, v: [[f32; 3]; 3], color: Rgb, normal: [f32; 3]) {
-        self.tris.push(Tri { v, color, normal });
+        self.tris.push(Tri { v, color, normal, em: 0.0 });
+    }
+
+    /// Unlit (emissive) quad: the rasterizer skips lighting and sheen for it,
+    /// so it reads as a light source rather than a shaded surface.
+    pub fn quad_em(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3],
+                   color: Rgb, normal: [f32; 3]) {
+        self.tris.push(Tri { v: [a, b, c], color, normal, em: 1.0 });
+        self.tris.push(Tri { v: [a, c, d], color, normal, em: 1.0 });
     }
 
     pub fn quad(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], color: Rgb, normal: [f32; 3]) {
@@ -98,7 +171,7 @@ impl Scene {
     pub fn box_(&mut self, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32, color: Rgb, shade_sides: bool) {
         let (r, g, b) = color;
         let top = (r, g, b);
-        let side = if shade_sides { (r * 3 / 4, g * 3 / 4, b * 3 / 4) } else { color };
+        let side = if shade_sides { ((r as u16 * 3 / 4) as u8, (g as u16 * 3 / 4) as u8, (b as u16 * 3 / 4) as u8) } else { color };
         let side2 = if shade_sides { (r / 2, g / 2, b / 2) } else { color };
         // top
         self.quad([x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], top, [0.0, 1.0, 0.0]);
@@ -112,6 +185,115 @@ impl Scene {
         self.quad([x0, y0, z1], [x0, y0, z0], [x0, y1, z0], [x0, y1, z1], side2, [-1.0, 0.0, 0.0]);
         // east (x1)
         self.quad([x1, y0, z0], [x1, y0, z1], [x1, y1, z1], [x1, y1, z0], side2, [1.0, 0.0, 0.0]);
+    }
+
+    /// Flat rounded rectangle (stadium / rounded-corner) lying on the XZ plane
+    /// at height `y`, facing up. `r` is the corner radius; it is clamped to
+    /// half the shortest side, so `r >= min(w,h)/2` yields a full stadium
+    /// (capsule). Used for the neon rim segments so they read as soft glowing
+    /// tubes instead of sharp rectangles. Convex fan from the centre, so the
+    /// outline must be walked in perimeter order.
+    /// Stadium outline (perimeter points + centre) shared by the rounded
+    /// rect / tube builders. `r` is clamped to half the shortest side, so
+    /// `r >= min(w,h)/2` yields a full stadium (capsule).
+    fn stadium(x0: f32, z0: f32, x1: f32, z1: f32, r: f32) -> Option<(Vec<[f32; 2]>, f32, f32)> {
+        let w = x1 - x0;
+        let h = z1 - z0;
+        if w <= 0.0 || h <= 0.0 { return None; }
+        let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        let cx = (x0 + x1) * 0.5;
+        let cz = (z0 + z1) * 0.5;
+        const SEG: usize = 5;
+        let hp = std::f32::consts::FRAC_PI_2;
+        let mut pts: Vec<[f32; 2]> = Vec::with_capacity(4 * (SEG + 1));
+        // Four corner arcs walked in perimeter order: TR, BR, BL, TL.
+        let corners: [(f32, f32, f32, f32); 4] = [
+            (x1 - r, z0 + r, -hp, 0.0),
+            (x1 - r, z1 - r, 0.0, hp),
+            (x0 + r, z1 - r, hp, std::f32::consts::PI),
+            (x0 + r, z0 + r, std::f32::consts::PI, 1.5 * hp),
+        ];
+        for (ccx, ccz, a0, a1) in corners {
+            for s in 0..=SEG {
+                let a = a0 + (a1 - a0) * s as f32 / SEG as f32;
+                pts.push([ccx + r * a.cos(), ccz + r * a.sin()]);
+            }
+        }
+        Some((pts, cx, cz))
+    }
+
+    /// Flat rounded rectangle (stadium / rounded-corner) lying on the XZ plane
+    /// at height `y`, facing up. Used for the neon rim segments so they read
+    /// as soft glowing tubes instead of sharp rectangles.
+    pub fn rounded_rect(&mut self, x0: f32, z0: f32, x1: f32, z1: f32, y: f32, r: f32, color: Rgb) {
+        self.rect_impl(x0, z0, x1, z1, y, r, color, false);
+    }
+
+    /// Emissive variant of `rounded_rect`: drawn unlit at full colour.
+    pub fn rounded_rect_em(&mut self, x0: f32, z0: f32, x1: f32, z1: f32, y: f32, r: f32, color: Rgb) {
+        self.rect_impl(x0, z0, x1, z1, y, r, color, true);
+    }
+
+    fn rect_impl(&mut self, x0: f32, z0: f32, x1: f32, z1: f32, y: f32, r: f32, color: Rgb, em: bool) {
+        let (pts, cx, cz) = match Self::stadium(x0, z0, x1, z1, r) { Some(v) => v, None => return };
+        let emf = if em { 1.0 } else { 0.0 };
+        let n = pts.len();
+        // convex fan from the centre, so the outline must be in perimeter order
+        for k in 0..n {
+            let p0 = pts[k];
+            let p1 = pts[(k + 1) % n];
+            self.tris.push(Tri {
+                v: [[cx, y, cz], [p0[0], y, p0[1]], [p1[0], y, p1[1]]],
+                color, normal: [0.0, 1.0, 0.0], em: emf,
+            });
+        }
+    }
+
+    /// Raised rounded tube (stadium prism): a flat stadium top at `y1` with
+    /// vertical sides down to `y0`. Reads as a physical neon tube sitting on
+    /// the board; the shaded sides give a bright white top definition even on
+    /// a light surface. `r` is the top corner radius (clamped to half the short
+    /// side, so a full stadium/capsule).
+    pub fn rounded_tube(&mut self, x0: f32, z0: f32, x1: f32, z1: f32, y0: f32, y1: f32, r: f32, color: Rgb) {
+        self.tube_impl(x0, z0, x1, z1, y0, y1, r, color, false);
+    }
+
+    /// Emissive variant of `rounded_tube`: drawn unlit at full colour.
+    pub fn rounded_tube_em(&mut self, x0: f32, z0: f32, x1: f32, z1: f32, y0: f32, y1: f32, r: f32, color: Rgb) {
+        self.tube_impl(x0, z0, x1, z1, y0, y1, r, color, true);
+    }
+
+    fn tube_impl(&mut self, x0: f32, z0: f32, x1: f32, z1: f32, y0: f32, y1: f32, r: f32, color: Rgb, em: bool) {
+        if y1 <= y0 { return; }
+        let (pts, cx, cz) = match Self::stadium(x0, z0, x1, z1, r) { Some(v) => v, None => return };
+        let emf = if em { 1.0 } else { 0.0 };
+        let n = pts.len();
+        // top cap (fan) at y1, facing up
+        for k in 0..n {
+            let p0 = pts[k];
+            let p1 = pts[(k + 1) % n];
+            self.tris.push(Tri {
+                v: [[cx, y1, cz], [p0[0], y1, p0[1]], [p1[0], y1, p1[1]]],
+                color, normal: [0.0, 1.0, 0.0], em: emf,
+            });
+        }
+        // sides: vertical quads from y0 to y1 with outward horizontal normals
+        for k in 0..n {
+            let p0 = pts[k];
+            let p1 = pts[(k + 1) % n];
+            let dx = p1[0] - p0[0];
+            let dz = p1[1] - p0[1];
+            let mx = (p0[0] + p1[0]) * 0.5 - cx;
+            let mz = (p0[1] + p1[1]) * 0.5 - cz;
+            let (mut nx, mut nz) = (-dz, dx);
+            if nx * mx + nz * mz < 0.0 { nx = -nx; nz = -nz; }
+            let len = (nx * nx + nz * nz).sqrt();
+            if len < 1e-9 { continue; }
+            nx /= len; nz /= len;
+            let nrm = [nx, 0.0, nz];
+            self.tris.push(Tri { v: [[p0[0], y0, p0[1]], [p1[0], y0, p1[1]], [p1[0], y1, p1[1]]], color, normal: nrm, em: emf });
+            self.tris.push(Tri { v: [[p0[0], y0, p0[1]], [p1[0], y1, p1[1]], [p0[0], y1, p0[1]]], color, normal: nrm, em: emf });
+        }
     }
 
     /// Vertical cylinder (for pawn bases etc.)
@@ -237,19 +419,72 @@ fn sheen(n: [f32; 3], fx: f32, fy: f32, cv: &CamV, f: f32, hw: f32, hh: f32, lig
     let h = [light[0] - d[0] / dl, light[1] - d[1] / dl, light[2] - d[2] / dl];
     let hl = (dot(h, h)).sqrt().max(1e-6);
     let s = dot(n, [h[0] / hl, h[1] / hl, h[2] / hl]).max(0.0);
-    s.powf(18.0) * strength
+    // s^18 by repeated squaring: powf() per pixel dominated the frame time
+    // in this software rasterizer (85 ms/frame at 1280x800 before this).
+    let s2 = s * s;
+    let s4 = s2 * s2;
+    let s8 = s4 * s4;
+    (s8 * s8 * s2) * strength
+}
+
+thread_local! {
+    static BG: std::cell::RefCell<(usize, usize, Vec<u32>)> =
+        std::cell::RefCell::new((0, 0, Vec::new()));
+}
+
+/// Backdrop behind the 3D scene: a deep indigo vertical gradient with a soft
+/// spotlight glow above the board and a gentle corner vignette. Cached per
+/// (w, h) - the per-pixel math runs once per resize, the blit is a memcpy.
+fn background(w: usize, h: usize) -> &'static [u32] {
+    BG.with(|c| {
+        let mut b = c.borrow_mut();
+        if b.0 != w || b.1 != h || b.2.len() != w * h {
+            let wf = w as f32;
+            let hf = h as f32;
+            // glow centre: above and slightly behind the board
+            let gx = wf * 0.5;
+            let gy = hf * 0.30;
+            let grx = wf * 0.62;
+            let gry = hf * 0.62;
+            let mut v = vec![0u32; w * h];
+            for y in 0..h {
+                let ty = y as f32 / hf;
+                // vertical gradient: near-black indigo at the top to a
+                // slightly lighter slate at the table line
+                let base_r = 9.0 + 26.0 * ty;
+                let base_g = 11.0 + 32.0 * ty;
+                let base_b = 30.0 + 52.0 * ty;
+                for x in 0..w {
+                    // soft elliptical spotlight glow (additive, warm-cool)
+                    let dx = (x as f32 - gx) / grx;
+                    let dy = (y as f32 - gy) / gry;
+                    let d2 = dx * dx + dy * dy;
+                    let glow = (1.0 - d2).max(0.0);
+                    let glow = glow * glow * 30.0;
+                    // corner vignette: darken towards the screen corners
+                    let cx = (x as f32 / wf - 0.5) * 2.0;
+                    let cy = (y as f32 / hf - 0.5) * 2.0;
+                    let vig = 1.0 - 0.28 * ((cx * cx + cy * cy) * 0.5).powf(1.6).min(1.0);
+                    let r = ((base_r + glow * 1.05) * vig).min(255.0) as u32;
+                    let g = ((base_g + glow * 1.0) * vig).min(255.0) as u32;
+                    let bl = ((base_b + glow * 0.85) * vig).min(255.0) as u32;
+                    v[y * w + x] = (r << 16) | (g << 8) | bl;
+                }
+            }
+            *b = (w, h, v);
+        }
+        // The cache never removes entries (same pattern as scene.rs board
+        // textures): hand out a long-lived ref into the thread-local vec.
+        // W/H are compile-time constants, so the rebuild branch never fires
+        // after the first frame and the ref stays valid for the thread.
+        let v: &'static Vec<u32> = unsafe { &*(std::ptr::addr_of!(b.2) as *const Vec<u32>) };
+        &v[..]
+    })
 }
 
 pub fn render(fb: &mut [u32], zbuf: &mut [f32], cam: &Camera, scene: &Scene, texes: &[Texture], w: usize, h: usize) {
-    // sky gradient
-    for y in 0..h {
-        let t = y as f32 / h as f32;
-        let r = (18.0 + 40.0 * t) as u32;
-        let g = (22.0 + 52.0 * t) as u32;
-        let b = (48.0 + 80.0 * t) as u32;
-        let c = (r << 16) | (g << 8) | b;
-        for x in 0..w { fb[y * w + x] = c; }
-    }
+    // backdrop: cached gradient + spotlight glow + vignette (rebuilt only on resize)
+    fb.copy_from_slice(background(w, h));
     for z in zbuf.iter_mut() { *z = f32::MAX; }
 
     let fwd = norm(sub(cam.target, cam.eye));
@@ -298,37 +533,46 @@ pub fn render(fb: &mut [u32], zbuf: &mut [f32], cam: &Camera, scene: &Scene, tex
         // lighting: warm key light + cool fill from the opposite side
         let fill = norm([0.55, 0.30, -0.60]);
         let lam = dot(tri.normal, light).max(0.0) * 0.75 + dot(tri.normal, fill).max(0.0) * 0.25;
-        let shade = 0.46 + 0.54 * lam;
+        // emissive tris (em > 0) are light sources: no key/fill shading,
+        // no sheen - they keep their colour at full brightness
+        let shade = if tri.em > 0.0 { 1.0 } else { 0.46 + 0.54 * lam };
         // glossy surfaces (table top, board rim) get a faint sheen
-        let sheen_s = if tri.normal[1] > 0.5 { 0.22 } else { 0.0 };
-        // distance fog blending toward the horizon haze color
-        let zavg = (cs[0][2] + cs[1][2] + cs[2][2]) / 3.0;
-        let fog = ((zavg - 12.0) / 24.0).clamp(0.0, 0.55);
-        let mix = |a: f32, b: f32| (a * (1.0 - fog) + b * fog) as u32;
-        let br = mix(tri.color.0 as f32 * shade, 46.0).min(255);
-        let bg = mix(tri.color.1 as f32 * shade, 56.0).min(255);
-        let bb = mix(tri.color.2 as f32 * shade, 90.0).min(255);
-        let col = (br << 16) | (bg << 8) | bb;
+        let sheen_s = if tri.em > 0.0 || tri.normal[1] <= 0.5 { 0.0 } else { 0.22 };
+        // no distance fog: the old haze washed the far half of the board
+        // toward navy and made it look like a dirty window over the print
+        let col = ((tri.color.0 as f32 * shade).min(255.0) as u32) << 16
+            | ((tri.color.1 as f32 * shade).min(255.0) as u32) << 8
+            | ((tri.color.2 as f32 * shade).min(255.0) as u32);
 
         let inv = 1.0 / area2;
         let x0 = minx.max(0); let x1 = maxx.min(w as i32 - 1);
         let y0 = miny.max(0); let y1 = maxy.min(h as i32 - 1);
 
+        // Edge-function coefficients hoisted out of the pixel loop. Within a
+        // row w_k decreases by exactly e_ky per pixel step, so the inner loop
+        // is three adds instead of six muls + three subs per edge.
+        let (e0x, e0y, q0x, q0y) = (sp[2].0 - sp[1].0, sp[2].1 - sp[1].1, sp[1].0, sp[1].1);
+        let (e1x, e1y, q1x, q1y) = (sp[0].0 - sp[2].0, sp[0].1 - sp[2].1, sp[2].0, sp[2].1);
+        let (e2x, e2y, q2x, q2y) = (sp[1].0 - sp[0].0, sp[1].1 - sp[0].1, sp[0].0, sp[0].1);
+        let iz0 = 1.0 / sp[0].2; let iz1 = 1.0 / sp[1].2; let iz2 = 1.0 / sp[2].2;
+
         for py in y0..=y1 {
             let fy = py as f32 + 0.5;
+            let dy0 = fy - q0y; let dy1 = fy - q1y; let dy2 = fy - q2y;
+            let dx = (x0 as f32 + 0.5);
+            let mut w0 = e0x * dy0 - e0y * (dx - q0x);
+            let mut w1 = e1x * dy1 - e1y * (dx - q1x);
+            let mut w2 = e2x * dy2 - e2y * (dx - q2x);
+            let mut fx = dx;
+            let row = py as usize * w;
             for px in x0..=x1 {
-                let fx = px as f32 + 0.5;
-                // barycentric edge functions; w0+w1+w2 == area2
-                let w0 = (sp[2].0 - sp[1].0) * (fy - sp[1].1) - (sp[2].1 - sp[1].1) * (fx - sp[1].0);
-                let w1 = (sp[0].0 - sp[2].0) * (fy - sp[2].1) - (sp[0].1 - sp[2].1) * (fx - sp[2].0);
-                let w2 = (sp[1].0 - sp[0].0) * (fy - sp[0].1) - (sp[1].1 - sp[0].1) * (fx - sp[0].0);
                 if area2 > 0.0 {
-                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 { continue; }
-                } else if w0 > 0.0 || w1 > 0.0 || w2 > 0.0 { continue; }
+                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 { w0 -= e0y; w1 -= e1y; w2 -= e2y; fx += 1.0; continue; }
+                } else if w0 > 0.0 || w1 > 0.0 || w2 > 0.0 { w0 -= e0y; w1 -= e1y; w2 -= e2y; fx += 1.0; continue; }
                 // perspective-correct depth
-                let iw = (w0 / sp[0].2 + w1 / sp[1].2 + w2 / sp[2].2) * inv;
+                let iw = (w0 * iz0 + w1 * iz1 + w2 * iz2) * inv;
                 let z = 1.0 / iw;
-                let idx = py as usize * w + px as usize;
+                let idx = row + px as usize;
                 if z < zbuf[idx] {
                     zbuf[idx] = z;
                     if sheen_s > 0.0 {
@@ -342,6 +586,7 @@ pub fn render(fb: &mut [u32], zbuf: &mut [f32], cam: &Camera, scene: &Scene, tex
                         fb[idx] = col;
                     }
                 }
+                w0 -= e0y; w1 -= e1y; w2 -= e2y; fx += 1.0;
             }
         }
     }
@@ -376,9 +621,7 @@ pub fn render(fb: &mut [u32], zbuf: &mut [f32], cam: &Camera, scene: &Scene, tex
         let fill = norm([0.55, 0.30, -0.60]);
         let lam = dot(tt.normal, light).max(0.0) * 0.75 + dot(tt.normal, fill).max(0.0) * 0.25;
         let shade = 0.46 + 0.54 * lam;
-        let zavg = (cs[0][2] + cs[1][2] + cs[2][2]) / 3.0;
-        let fog = ((zavg - 12.0) / 24.0).clamp(0.0, 0.55);
-        let fr = 46.0 * fog; let fg = 56.0 * fog; let fbz = 90.0 * fog;
+        // (fog removed - see the solid pass above)
 
         // mip level from screen-space texel density
         let tw = tex.w as f32; let th = tex.h as f32;
@@ -400,38 +643,109 @@ pub fn render(fb: &mut [u32], zbuf: &mut [f32], cam: &Camera, scene: &Scene, tex
         let x0 = minx.max(0); let x1 = maxx.min(w as i32 - 1);
         let y0 = miny.max(0); let y1 = maxy.min(h as i32 - 1);
 
+        // Same hoisted/incremental edge functions as the solid pass.
+        let (e0x, e0y, q0x, q0y) = (sp[2].0 - sp[1].0, sp[2].1 - sp[1].1, sp[1].0, sp[1].1);
+        let (e1x, e1y, q1x, q1y) = (sp[0].0 - sp[2].0, sp[0].1 - sp[2].1, sp[2].0, sp[2].1);
+        let (e2x, e2y, q2x, q2y) = (sp[1].0 - sp[0].0, sp[1].1 - sp[0].1, sp[0].0, sp[0].1);
+        let sheen_t = tt.normal[1] > 0.5;
+
         for py in y0..=y1 {
             let fy = py as f32 + 0.5;
+            let dy0 = fy - q0y; let dy1 = fy - q1y; let dy2 = fy - q2y;
+            let dx = (x0 as f32 + 0.5);
+            let mut w0 = e0x * dy0 - e0y * (dx - q0x);
+            let mut w1 = e1x * dy1 - e1y * (dx - q1x);
+            let mut w2 = e2x * dy2 - e2y * (dx - q2x);
+            let mut fx = dx;
+            let row = py as usize * w;
             for px in x0..=x1 {
-                let fx = px as f32 + 0.5;
-                let w0 = (sp[2].0 - sp[1].0) * (fy - sp[1].1) - (sp[2].1 - sp[1].1) * (fx - sp[1].0);
-                let w1 = (sp[0].0 - sp[2].0) * (fy - sp[2].1) - (sp[0].1 - sp[2].1) * (fx - sp[2].0);
-                let w2 = (sp[1].0 - sp[0].0) * (fy - sp[0].1) - (sp[1].1 - sp[0].1) * (fx - sp[0].0);
                 if area2 > 0.0 {
-                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 { continue; }
-                } else if w0 > 0.0 || w1 > 0.0 || w2 > 0.0 { continue; }
-                let iw = (w0 * iz[0] + w1 * iz[1] + w2 * iz[2]) * inv;
-                if iw <= 0.0 { continue; }
-                let z = 1.0 / iw;
-                let idx = py as usize * w + px as usize;
-                if z >= zbuf[idx] { continue; }
+                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 { w0 -= e0y; w1 -= e1y; w2 -= e2y; fx += 1.0; continue; }
+                } else if w0 > 0.0 || w1 > 0.0 || w2 > 0.0 { w0 -= e0y; w1 -= e1y; w2 -= e2y; fx += 1.0; continue; }
                 let den = w0 * iz[0] + w1 * iz[1] + w2 * iz[2];
-                let u = (w0 * iv[0][0] + w1 * iv[1][0] + w2 * iv[2][0]) / den;
-                let v = (w0 * iv[0][1] + w1 * iv[1][1] + w2 * iv[2][1]) / den;
-                let p = tex.sample(lod, u, v);
-                let mut r = ((p >> 16 & 0xff) as f32 * shade * (1.0 - fog) + fr).min(255.0);
-                let mut g = ((p >> 8 & 0xff) as f32 * shade * (1.0 - fog) + fg).min(255.0);
-                let mut b = ((p & 0xff) as f32 * shade * (1.0 - fog) + fbz).min(255.0);
-                if tt.normal[1] > 0.5 {
-                    // lacquer-like sheen over the board print
-                    let s = sheen(tt.normal, fx, fy, &cv, f, hw, hh, light, 0.09);
-                    r = (r + s * 220.0).min(255.0);
-                    g = (g + s * 220.0).min(255.0);
-                    b = (b + s * 230.0).min(255.0);
+                // NOTE: the validity test is iw = den/area2, NOT den itself -
+                // back-facing (negative-winding) triangles have den < 0 AND
+                // area2 < 0, so iw > 0 and they are perfectly visible. Testing
+                // den <= 0 here blanked the whole board print.
+                let iw = den * inv;
+                if iw <= 0.0 { w0 -= e0y; w1 -= e1y; w2 -= e2y; fx += 1.0; continue; }
+                let z = 1.0 / iw;
+                let idx = row + px as usize;
+                if z < zbuf[idx] {
+                    let rden = 1.0 / den;
+                    let u = (w0 * iv[0][0] + w1 * iv[1][0] + w2 * iv[2][0]) * rden;
+                    let v = (w0 * iv[0][1] + w1 * iv[1][1] + w2 * iv[2][1]) * rden;
+                    let p = tex.sample(lod, u, v);
+                    let mut r = ((p >> 16 & 0xff) as f32 * shade).min(255.0);
+                    let mut g = ((p >> 8 & 0xff) as f32 * shade).min(255.0);
+                    let mut b = ((p & 0xff) as f32 * shade).min(255.0);
+                    if sheen_t {
+                        // lacquer-like sheen over the board print
+                        let s = sheen(tt.normal, fx, fy, &cv, f, hw, hh, light, 0.09);
+                        r = (r + s * 220.0).min(255.0);
+                        g = (g + s * 220.0).min(255.0);
+                        b = (b + s * 230.0).min(255.0);
+                    }
+                    zbuf[idx] = z;
+                    fb[idx] = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
                 }
-                zbuf[idx] = z;
-                fb[idx] = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                w0 -= e0y; w1 -= e1y; w2 -= e2y; fx += 1.0;
             }
         }
     }
+}
+
+/// Cheap edge-aware anti-alias pass. A pixel is blended with the average of
+/// its four neighbours only where local contrast is high (geometry
+/// silhouettes against a different surface), so flat areas and printed text
+/// stay crisp while stair-step edges soften. Runs between the 3D render and
+/// the UI overlay, so UI text is never touched.
+pub fn post_aa(fb: &mut [u32], w: usize, h: usize) {
+    use std::cell::RefCell;
+    thread_local! {
+        static SNAP: RefCell<Vec<u32>> = RefCell::new(Vec::new());
+    }
+    SNAP.with(|s| {
+        let mut snap = s.borrow_mut();
+        if snap.len() != fb.len() {
+            snap.resize(fb.len(), 0);
+        }
+        snap.copy_from_slice(fb);
+        const TH: u32 = 60; // mean channel difference that counts as an edge
+        const BLEND: f32 = 0.5;
+        for y in 1..h - 1 {
+            let row = y * w;
+            for x in 1..w - 1 {
+                let i = row + x;
+                let c = snap[i];
+                let cr = (c >> 16) & 255;
+                let cg = (c >> 8) & 255;
+                let cb = c & 255;
+                let mut dmax = 0u32;
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                for &j in &[i + 1, i - 1, i + w, i - w] {
+                    let n = snap[j];
+                    let nr = (n >> 16) & 255;
+                    let ng = (n >> 8) & 255;
+                    let nb = n & 255;
+                    let d = (cr.abs_diff(nr) + cg.abs_diff(ng) + cb.abs_diff(nb)) / 3;
+                    if d > dmax {
+                        dmax = d;
+                    }
+                    sr += nr;
+                    sg += ng;
+                    sb += nb;
+                }
+                if dmax > TH {
+                    let ar = sr / 4;
+                    let ag = sg / 4;
+                    let ab = sb / 4;
+                    let mc = |a: u32, b: u32| (a as f32 + (b as f32 - a as f32) * BLEND) as u32;
+                    fb[i] = (mc(cr, ar) << 16) | (mc(cg, ag) << 8) | mc(cb, ab);
+                }
+            }
+        }
+    });
 }

@@ -319,6 +319,8 @@ struct Offer {
     to: usize,
     give: Vec<usize>,
     get: Vec<usize>,
+    give_jail: u32,
+    get_jail: u32,
     cash_out: u32,
     cash_in: u32,
 }
@@ -1126,7 +1128,7 @@ async fn handle_message(
             }
         }
 
-        C2S::TradePropose { to, give, get, cash_out, cash_in } => {
+        C2S::TradePropose { to, give, get, cash_out, cash_in, give_jail, get_jail } => {
             let mut rooms = rooms.lock().await;
             let (code, seat) = match (&conn.room, conn.seat) {
                 (Some(c), Some(s)) => (c.clone(), s),
@@ -1165,16 +1167,18 @@ async fn handle_message(
             let get = clean(get);
             let cash_out = cash_out.min(1_000_000);
             let cash_in = cash_in.min(1_000_000);
-            if let Some(e) = game.trade_error(seat, to, &give, &get, cash_out, cash_in) {
+            let give_jail = give_jail.min(2);
+            let get_jail = get_jail.min(2);
+            if let Some(e) = game.trade_error(seat, to, &give, &get, cash_out, cash_in, give_jail, get_jail) {
                 send(S2C::Err { m: e }); return;
             }
             if game.players[to].kind == Kind::Ai {
                 // AI seats answer instantly, exactly like in the local game
-                let accept = game.ai_trade_accepts(to, seat, &give, &get, cash_out, cash_in);
+                let accept = game.ai_trade_accepts(to, seat, &give, &get, cash_out, cash_in, give_jail, get_jail);
                 let g = room.game.as_mut().unwrap();
                 let mut done = false;
                 if accept {
-                    done = g.exec_trade(seat, to, &give, &get, cash_out, cash_in);
+                    done = g.exec_trade(seat, to, &give, &get, cash_out, cash_in, give_jail, get_jail);
                 }
                 if !done {
                     g.log(format!("{} DECLINES THE TRADE.", g.players[to].name));
@@ -1188,9 +1192,9 @@ async fn handle_message(
                 }
             } else {
                 // hold the offer and unicast it to the target only
-                room.pending_offer = Some(Offer { from: seat, to, give: give.clone(), get: get.clone(), cash_out, cash_in });
+                room.pending_offer = Some(Offer { from: seat, to, give: give.clone(), get: get.clone(), give_jail, get_jail, cash_out, cash_in });
                 if let Some(tx) = &room.seats[to].tx {
-                    let _ = tx.send(S2C::TradeOffer { from: seat, give, get, cash_out, cash_in });
+                    let _ = tx.send(S2C::TradeOffer { from: seat, give, get, cash_out, cash_in, give_jail, get_jail });
                 }
             }
         }
@@ -1219,7 +1223,7 @@ async fn handle_message(
             // the world may have moved on since the offer went out (rolls,
             // buys, rents): the engine re-validates before anything changes
             // hands, so a stale offer can never transfer property illegally
-            if let Some(e) = game.trade_error(offer.from, offer.to, &offer.give, &offer.get, offer.cash_out, offer.cash_in) {
+            if let Some(e) = game.trade_error(offer.from, offer.to, &offer.give, &offer.get, offer.cash_out, offer.cash_in, offer.give_jail, offer.get_jail) {
                 room.pending_offer = None;
                 send(S2C::Err { m: e.clone() });
                 if let Some(tx) = &room.seats[offer.from].tx {
@@ -1229,7 +1233,7 @@ async fn handle_message(
             }
             let mut done = false;
             if ok {
-                done = game.exec_trade(offer.from, offer.to, &offer.give, &offer.get, offer.cash_out, offer.cash_in);
+                done = game.exec_trade(offer.from, offer.to, &offer.give, &offer.get, offer.cash_out, offer.cash_in, offer.give_jail, offer.get_jail);
             }
             if !done {
                 if ok {

@@ -291,7 +291,7 @@ fn build_shot(path: &str) {
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
     let prompt = prompt_for(&g, true);
     ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false);
-    ui::draw_build_menu(&mut fb, W, H, &g, IHit::None);
+    ui::draw_build_menu(&mut fb, W, H, &g, IHit::None, 0);
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {}", path);
 }

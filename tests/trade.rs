@@ -16,8 +16,8 @@ fn basic_trade_moves_ownership_and_cash() {
     let p1 = g.players[1].cash;
 
     // legal: P0 gives 1+3, gets 6, adds $100, P1 adds $50
-    assert!(g.trade_error(0, 1, &[1, 3], &[6], 100, 50).is_none());
-    assert!(g.exec_trade(0, 1, &[1, 3], &[6], 100, 50));
+    assert!(g.trade_error(0, 1, &[1, 3], &[6], 100, 50, 0, 0).is_none());
+    assert!(g.exec_trade(0, 1, &[1, 3], &[6], 100, 50, 0, 0));
     assert_eq!(g.owner[1], Some(1));
     assert_eq!(g.owner[3], Some(1));
     assert_eq!(g.owner[6], Some(0));
@@ -31,20 +31,20 @@ fn illegal_trades_are_rejected() {
     g.owner[1] = Some(0);
     g.owner[6] = Some(1);
     // trading a property you don't own
-    assert!(g.trade_error(0, 1, &[6], &[1], 0, 0).is_some());
+    assert!(g.trade_error(0, 1, &[6], &[1], 0, 0, 0, 0).is_some());
     // trading with yourself
-    assert!(g.trade_error(0, 0, &[], &[], 0, 0).is_some());
+    assert!(g.trade_error(0, 0, &[], &[], 0, 0, 0, 0).is_some());
     // offering more cash than you have
     let poor = g.players[0].cash + 1;
-    assert!(g.trade_error(0, 1, &[], &[], poor, 0).is_some());
+    assert!(g.trade_error(0, 1, &[], &[], poor, 0, 0, 0).is_some());
     // partner asked to pay more than they have
     let rich = g.players[1].cash + 1;
-    assert!(g.trade_error(0, 1, &[], &[1], 0, rich).is_some());
+    assert!(g.trade_error(0, 1, &[], &[1], 0, rich, 0, 0).is_some());
     // buildings block the trade
     g.houses[1] = 2;
-    assert!(g.trade_error(0, 1, &[1], &[6], 0, 0).is_some());
+    assert!(g.trade_error(0, 1, &[1], &[6], 0, 0, 0, 0).is_some());
     // empty trade is legal (no-op)
-    assert!(g.trade_error(0, 1, &[], &[], 0, 0).is_none());
+    assert!(g.trade_error(0, 1, &[], &[], 0, 0, 0, 0).is_none());
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn mortgage_travels_with_property() {
     g.owner[6] = Some(1);
     assert!(g.mortgage_property(0, 1));
     assert!(g.mortgaged[1]);
-    assert!(g.exec_trade(0, 1, &[1], &[6], 0, 0));
+    assert!(g.exec_trade(0, 1, &[1], &[6], 0, 0, 0, 0));
     assert_eq!(g.owner[1], Some(1));
     assert!(g.mortgaged[1], "mortgage must stay on the space after trade");
 }
@@ -65,8 +65,8 @@ fn ai_values_group_completing_picks_higher() {
     // P1 owns 1 and 3 (brown group); P0 offers 6 for it -> should not complete brown for P0
     // (no assertion on exact numbers, just that a fair cash-for-prop deal is decidable)
     for &s in &[1usize, 3, 6] { g.owner[s] = Some(if s == 6 { 1 } else { 0 }); }
-    let _ = g.ai_trade_accepts(1, 0, &[6], &[1], 200, 0);
-    let _ = g.ai_trade_accepts(1, 0, &[6], &[1, 3], 200, 0);
+    let _ = g.ai_trade_accepts(1, 0, &[6], &[1], 200, 0, 0, 0);
+    let _ = g.ai_trade_accepts(1, 0, &[6], &[1, 3], 200, 0, 0, 0);
     // giving away a group-completing pick for little should be refused;
     // a big cash offer for it should be acceptable sometimes - both runs must not panic
 }

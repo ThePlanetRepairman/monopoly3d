@@ -74,7 +74,8 @@ pub enum NetCmd {
     StartNow,
     Restart,
     /// Trade proposal to another seat; the server validates and forwards it.
-    TradePropose { to: usize, give: Vec<usize>, get: Vec<usize>, cash_out: u32, cash_in: u32 },
+    TradePropose { to: usize, give: Vec<usize>, get: Vec<usize>, cash_out: u32, cash_in: u32,
+        give_jail: u32, get_jail: u32 },
     /// Answer to a pending incoming offer.
     TradeResp { ok: bool },
     /// Withdraw our pending offer.
@@ -121,7 +122,8 @@ pub enum NetEvent {
     /// A shoutbox message from the server.
     Chat(String, String),
     /// An incoming trade offer addressed to this seat.
-    TradeOffer { from: usize, give: Vec<usize>, get: Vec<usize>, cash_out: u32, cash_in: u32 },
+    TradeOffer { from: usize, give: Vec<usize>, get: Vec<usize>, cash_out: u32, cash_in: u32,
+        give_jail: u32, get_jail: u32 },
     /// Outcome of our pending offer, or a withdrawal notice for a target.
     TradeResult { ok: bool, m: String, from: usize },
     State(Box<Game>),
@@ -190,8 +192,8 @@ pub fn cmd_to_c2s(cmd: NetCmd) -> Option<C2S> {
         NetCmd::Ready(ok) => C2S::Ready { ok },
         NetCmd::StartNow => C2S::StartNow,
         NetCmd::Restart => C2S::Restart,
-        NetCmd::TradePropose { to, give, get, cash_out, cash_in } => C2S::TradePropose {
-            to, give, get, cash_out, cash_in,
+        NetCmd::TradePropose { to, give, get, cash_out, cash_in, give_jail, get_jail } => C2S::TradePropose {
+            to, give, get, cash_out, cash_in, give_jail, get_jail,
         },
         NetCmd::TradeResp { ok } => C2S::TradeResp { ok },
         NetCmd::TradeCancel => C2S::TradeCancel,
@@ -219,7 +221,7 @@ pub fn s2c_to_event(s2c: S2C) -> Option<NetEvent> {
         S2C::ServerInfo { advertising, external_ip, external_port, lan_ip, status, has_key } => NetEvent::ServerInfo { advertising, external_ip, external_port, lan_ip, status, has_key },
         S2C::IpDetected { ip, via } => NetEvent::IpDetected { ip, via },
         S2C::Chat { name, msg } => NetEvent::Chat(name, msg),
-        S2C::TradeOffer { from, give, get, cash_out, cash_in } => NetEvent::TradeOffer { from, give, get, cash_out, cash_in },
+        S2C::TradeOffer { from, give, get, cash_out, cash_in, give_jail, get_jail } => NetEvent::TradeOffer { from, give, get, cash_out, cash_in, give_jail, get_jail },
         S2C::TradeResult { ok, m, from } => NetEvent::TradeResult { ok, m, from },
         S2C::State { game } => NetEvent::State(Box::new(game)),
         S2C::Ended { reason } => NetEvent::Ended(reason),

@@ -11,14 +11,14 @@ a table on your LAN / over the internet and let anyone join from a browser.
 
 No Rust toolchain, no build step. Download, `chmod +x <file>`, run:
 
-* **[monopoly3d-x86_64-linux-v0.8.4](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.4/monopoly3d-x86_64-linux-v0.8.4)** (~54 MB) —
+* **[monopoly3d-x86_64-linux-v0.8.5](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.5/monopoly3d-x86_64-linux-v0.8.5)** (~54 MB) —
   the game client for x86-64 Linux (Intel or AMD). Solo vs the computer,
   hotseat, or join any server.
-* **[monopoly3d-server-x86_64-linux-v0.8.4](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.4/monopoly3d-server-x86_64-linux-v0.8.4)** (~20 MB) —
+* **[monopoly3d-server-x86_64-linux-v0.8.5](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.5/monopoly3d-server-x86_64-linux-v0.8.5)** (~20 MB) —
   the dedicated server for x86-64 Linux. Hosts online games **and serves
   the whole browser client**: players just open
   `http://your-machine:7777/` — zero install for them.
-* **[monopoly3d-server-aarch64-linux-v0.8.4](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.4/monopoly3d-server-aarch64-linux-v0.8.4)** (~19 MB) —
+* **[monopoly3d-server-aarch64-linux-v0.8.5](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.5/monopoly3d-server-aarch64-linux-v0.8.5)** (~19 MB) —
   the same server for ARM64 Linux (Raspberry Pi 4/5 with 64-bit OS, ARM
   cloud instances, ...).
 

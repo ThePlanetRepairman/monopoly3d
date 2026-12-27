@@ -18,16 +18,18 @@ impl Group {
             Group::DarkBlue => "DARK BLUE",
         }
     }
+    /// Exact colour of the printed band on the board texture (sampled from
+    /// assets/board_*.raw), so UI chips/swatches match the board 1:1.
     pub fn color(&self) -> (u8, u8, u8) {
         match self {
-            Group::Brown => (149, 84, 54),
-            Group::LightBlue => (170, 224, 250),
-            Group::Pink => (217, 58, 150),
-            Group::Orange => (247, 148, 29),
-            Group::Red => (237, 27, 36),
-            Group::Yellow => (254, 242, 0),
-            Group::Green => (31, 178, 90),
-            Group::DarkBlue => (0, 114, 187),
+            Group::Brown => (134, 76, 56),
+            Group::LightBlue => (172, 220, 240),
+            Group::Pink => (197, 56, 132),
+            Group::Orange => (236, 139, 44),
+            Group::Red => (219, 36, 40),
+            Group::Yellow => (255, 240, 4),
+            Group::Green => (19, 168, 87),
+            Group::DarkBlue => (0, 102, 164),
         }
     }
     pub fn all() -> [Group; 8] {
@@ -117,7 +119,6 @@ pub struct Player {
     pub pos: usize,
     pub in_jail: bool,
     pub jail_turns: u32,
-    pub jail_cards: u32,
     pub alive: bool,
     pub bankrupt_turn: u32,
     /// dropped out of a network game mid-play (connection gone): out of play
@@ -131,11 +132,14 @@ impl Player {
     pub fn is_ai(&self) -> bool { self.kind == Kind::Ai }
 }
 
+// Deliberately NOT the red/blue/green/orange of the old set: those clashed
+// with the property group colours (red, light blue, green, orange, dark blue
+// groups). These four read as "pieces" on the board and as LED colours.
 pub const PLAYER_COLORS: [(u8, u8, u8); 4] = [
-    (226, 60, 60),   // red
-    (56, 116, 235),  // blue
-    (46, 178, 92),   // green
-    (245, 150, 30),  // orange
+    (58, 118, 255), // electric blue (white was rejected: reads as "bank")
+    (162, 72, 226),  // violet
+    (28, 182, 196),  // teal
+    (255, 196, 40),  // gold
 ];
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -238,6 +242,10 @@ pub struct Game {
     /// explicitly with END TURN.
     pub awaiting_end: bool,
     pub mortgaged: Vec<bool>,  // per space: true if mortgaged
+    /// Holder of each of the two "Get Out of Jail Free" cards (one per deck
+    /// copy); None = still in the box. Kept until used or traded.
+    #[serde(default)]
+    pub jail_holders: [Option<usize>; 2],
     pub language: Language,
     /// House rules in force for this game (official defaults; the lobby /
     /// start menu can deviate). Server-authoritative in net games.
@@ -286,7 +294,6 @@ impl Game {
                 pos: 0,
                 in_jail: false,
                 jail_turns: 0,
-                jail_cards: 0,
                 alive: true,
                 bankrupt_turn: 0,
                 gone: false,
@@ -316,6 +323,7 @@ impl Game {
             rules: Rules::default(),
             pot: 0,
             auction: None,
+            jail_holders: [None, None],
             rng: Rng(seed | 1),
         };
         g.toss_first_turn();
@@ -581,13 +589,16 @@ impl Game {
 
     /// Returns Some(reason) when the offer breaks a rule, None when it is legal.
     pub fn trade_error(&self, from: usize, to: usize, give: &[usize], get: &[usize],
-                       cash_out: u32, cash_in: u32) -> Option<String> {
+                       cash_out: u32, cash_in: u32,
+                       give_jail: u32, get_jail: u32) -> Option<String> {
         if from == to { return Some("CANNOT TRADE WITH YOURSELF".into()); }
         if !self.players[from].alive || !self.players[to].alive {
             return Some("TRADE PARTNER IS BANKRUPT".into());
         }
         if self.players[from].cash < cash_out { return Some("NOT ENOUGH CASH TO OFFER".into()); }
         if self.players[to].cash < cash_in { return Some("PARTNER CANNOT PAY THAT CASH".into()); }
+        if self.jail_cards(from) < give_jail { return Some("NOT ENOUGH JAIL CARDS TO OFFER".into()); }
+        if self.jail_cards(to) < get_jail { return Some("PARTNER HAS NO JAIL CARD TO GIVE".into()); }
         for &s in give {
             if self.owner[s] != Some(from) { return Some(format!("{} IS NOT YOURS", BOARD[s].name)); }
             if self.houses[s] > 0 { return Some(format!("SELL BUILDINGS ON {} FIRST", BOARD[s].name)); }
@@ -602,13 +613,25 @@ impl Game {
     /// Execute a legal trade; properties (with mortgage state) and cash change
     /// hands. Logs the result. Returns false (and logs why) when illegal.
     pub fn exec_trade(&mut self, from: usize, to: usize, give: &[usize], get: &[usize],
-                      cash_out: u32, cash_in: u32) -> bool {
-        if let Some(err) = self.trade_error(from, to, give, get, cash_out, cash_in) {
+                      cash_out: u32, cash_in: u32,
+                      give_jail: u32, get_jail: u32) -> bool {
+        if let Some(err) = self.trade_error(from, to, give, get, cash_out, cash_in, give_jail, get_jail) {
             self.log(format!("TRADE REJECTED: {}", err));
             return false;
         }
         for &s in give { self.owner[s] = Some(to); }
         for &s in get { self.owner[s] = Some(from); }
+        // kept Get Out of Jail Free cards change hands too
+        for _ in 0..give_jail {
+            if let Some(s) = self.jail_holders.iter().position(|h| *h == Some(from)) {
+                self.jail_holders[s] = Some(to);
+            }
+        }
+        for _ in 0..get_jail {
+            if let Some(s) = self.jail_holders.iter().position(|h| *h == Some(to)) {
+                self.jail_holders[s] = Some(from);
+            }
+        }
         self.players[from].cash -= cash_out;
         self.players[from].cash += cash_in;
         self.players[to].cash += cash_out;
@@ -617,8 +640,12 @@ impl Game {
             if v.is_empty() { "NONE".to_string() }
             else { v.iter().map(|&s| BOARD[s].name).collect::<Vec<_>>().join(", ") }
         };
-        self.log(format!("TRADE OK: {} GIVES [{}] + ${} FOR [{}] + ${}",
-            self.players[from].name, list(give), cash_out, list(get), cash_in));
+        let jail = |n: u32| -> String {
+            if n == 0 { String::new() } else { format!(" + {} JAIL CARD{}", n, if n > 1 { "S" } else { "" }) }
+        };
+        self.log(format!("TRADE OK: {} GIVES [{}] + ${}{} FOR [{}] + ${}{}",
+            self.players[from].name, list(give), cash_out, jail(give_jail),
+            list(get), cash_in, jail(get_jail)));
         true
     }
 
@@ -629,7 +656,8 @@ impl Game {
     /// complete group. The AI keeps a $100 cushion. Accepts when the deal is
     /// at least ~8% in its favour.
     pub fn ai_trade_accepts(&self, ai: usize, from: usize, give: &[usize], get: &[usize],
-                            cash_out: u32, cash_in: u32) -> bool {
+                            cash_out: u32, cash_in: u32,
+                            give_jail: u32, get_jail: u32) -> bool {
         let group_val = |s: usize, holder: usize, mut v: i64| -> i64 {
             if self.mortgaged[s] { v /= 2; }
             if let Some(gr) = BOARD[s].group {
@@ -641,6 +669,8 @@ impl Game {
         };
         let mut incoming = cash_out as i64;
         for &s in give { incoming += group_val(s, ai, BOARD[s].price as i64); }
+        // a kept Get Out of Jail Free card is worth about its jail fee
+        incoming += give_jail as i64 * 50;
         // outgoing: same valuation, but a pick that would hand the proposer a
         // complete colour group counts double (never give monopolies cheap)
         let mut outgoing = cash_in as i64;
@@ -654,6 +684,7 @@ impl Game {
             }
             outgoing += v;
         }
+        outgoing += get_jail as i64 * 50;
         if self.players[ai].cash < cash_in.saturating_add(100) { outgoing += 60; }
         incoming * 100 >= outgoing * 108
     }
@@ -744,6 +775,11 @@ impl Game {
             false
         } else {
             // bankrupt: transfer everything
+            // held Get Out of Jail Free cards are assets: they follow the
+            // properties to the creditor, or return to the box
+            for hc in self.jail_holders.iter_mut() {
+                if *hc == Some(p) { *hc = to; }
+            }
             let remaining = self.players[p].cash;
             match to {
                 Some(o) => {
@@ -1287,7 +1323,9 @@ impl Game {
                 self.send_to_jail(p);
             }
             CardEffect::GetOutOfJail => {
-                self.players[p].jail_cards += 1;
+                if let Some(s) = self.jail_holders.iter().position(|h| h.is_none()) {
+                    self.jail_holders[s] = Some(p);
+                }
                 self.log(format!("{} KEEPS THE GET OUT OF JAIL FREE CARD", self.players[p].name));
             }
         }
@@ -1319,8 +1357,10 @@ impl Game {
             self.players[p].jail_turns = 0;
             self.log(format!("{} PAYS $50 AND LEAVES JAIL", self.players[p].name));
             // then rolls normally this turn
-        } else if self.players[p].jail_cards > 0 {
-            self.players[p].jail_cards -= 1;
+        } else if self.jail_cards(p) > 0 {
+            if let Some(s) = self.jail_holders.iter().position(|h| *h == Some(p)) {
+                self.jail_holders[s] = None;
+            }
             self.players[p].in_jail = false;
             self.players[p].jail_turns = 0;
             self.log(format!("{} USES A GET OUT OF JAIL FREE CARD", self.players[p].name));
@@ -1329,7 +1369,12 @@ impl Game {
 
     pub fn has_jail_options(&self) -> bool {
         let p = &self.players[self.current];
-        p.in_jail && (p.cash >= 50 || p.jail_cards > 0)
+        p.in_jail && (p.cash >= 50 || self.jail_cards(self.current) > 0)
+    }
+
+    /// Number of "Get Out of Jail Free" cards player `p` is keeping.
+    pub fn jail_cards(&self, p: usize) -> u32 {
+        self.jail_holders.iter().filter(|h| **h == Some(p)).count() as u32
     }
 }
 
@@ -1369,10 +1414,10 @@ impl Game {
                 let pl = &self.players[p];
                 if pl.in_jail {
                     // pay jail fee if rich or late game; else try doubles
-                    if (pl.cash > 300 || self.turn_no > 60) && (pl.cash >= 50 || pl.jail_cards > 0) {
+                    if (pl.cash > 300 || self.turn_no > 60) && (pl.cash >= 50 || self.jail_cards(p) > 0) {
                         self.pay_jail_fee();
                         self.roll();
-                    } else if pl.jail_cards > 0 {
+                    } else if self.jail_cards(p) > 0 {
                         self.pay_jail_fee();
                         self.roll();
                     } else {

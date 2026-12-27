@@ -247,6 +247,8 @@ pub struct App {
 
     pub mort_menu: bool,
     pub build_menu: bool,
+    /// first visible row in the build menu list (list scrolls when > 6 groups)
+    pub bld_scroll: usize,
     pub mort_sel: usize,
     pub opt_open: bool,
     /// House rules for LOCAL games (set via the RULES button / menu).
@@ -255,6 +257,11 @@ pub struct App {
     /// House-rules menu open (local start menu or net lobby).
     pub rules_menu: bool,
     pub trade: TradeState,
+    /// title-deed popup (space, app.time it expires) shown for one second
+    /// when the current player lands on an unowned buyable space
+    pub deed_pop: Option<(usize, f32)>,
+    /// previous position of the current player, to detect landings
+    pub last_seen_pos: Option<usize>,
     pub net: NetState,
     /// A local game paused because the network game took over.
     pub local_saved: Option<Game>,
@@ -310,11 +317,14 @@ pub struct TradeState {
     pub get: Vec<usize>,    // spaces you request
     pub cash_out: u32,      // cash you add
     pub cash_in: u32,       // cash partner adds
+    pub give_jail: u32,     // Get Out of Jail Free cards you offer
+    pub get_jail: u32,      // Get Out of Jail Free cards you request
 }
 
 impl TradeState {
     pub fn fresh() -> TradeState {
-        TradeState { open: false, await_resp: false, target: 0, give: Vec::new(), get: Vec::new(), cash_out: 0, cash_in: 0 }
+        TradeState { open: false, await_resp: false, target: 0, give: Vec::new(), get: Vec::new(),
+                     cash_out: 0, cash_in: 0, give_jail: 0, get_jail: 0 }
     }
 }
 
@@ -329,6 +339,8 @@ pub fn trade_reset(app: &mut App) {
     app.trade.get.clear();
     app.trade.cash_out = 0;
     app.trade.cash_in = 0;
+    app.trade.give_jail = 0;
+    app.trade.get_jail = 0;
     if let Some(g) = app.game.as_ref() {
         let n = g.players.len();
         let mut t = g.current;
@@ -357,6 +369,19 @@ pub fn trade_cycle_target(app: &mut App, dir: i32) {
     app.trade.cash_in = 0;
 }
 
+/// +/− stepper of the trade menu's Get Out of Jail Free card rows.
+/// Clamped to the number of cards that side actually holds.
+pub fn trade_toggle_jail(app: &mut App, side: usize, dir: i32) {
+    let (cur, max) = {
+        let g = app.game.as_ref().unwrap();
+        let t = if side == 0 { g.current } else { app.trade.target.min(g.players.len() - 1) };
+        let cur = if side == 0 { app.trade.give_jail } else { app.trade.get_jail };
+        (cur as i64, g.jail_cards(t) as i64)
+    };
+    let nv = (cur + dir as i64).clamp(0, max) as u32;
+    if side == 0 { app.trade.give_jail = nv; } else { app.trade.get_jail = nv; }
+}
+
 /// Open the trade menu (T key or options). In a network game the first
 /// offer must never be aimed at yourself, so the target is advanced.
 pub fn open_trade_menu(app: &mut App) {
@@ -373,8 +398,8 @@ pub fn open_trade_menu(app: &mut App) {
     }
 }
 
-/// Compact "properties + cash" summary for the trade-offer popup lines.
-pub fn offer_summary(spaces: &[usize], cash: u32) -> String {
+/// Compact "properties + cash (+ jail cards)" summary for trade popups.
+pub fn offer_summary(spaces: &[usize], cash: u32, jail: u32) -> String {
     let mut s = String::new();
     if !spaces.is_empty() {
         let names: Vec<String> = spaces.iter()
@@ -386,7 +411,12 @@ pub fn offer_summary(spaces: &[usize], cash: u32) -> String {
         }
     } else if cash > 0 {
         s = format!("${}", cash);
-    } else {
+    }
+    if jail > 0 {
+        if !s.is_empty() { s.push_str(" + "); }
+        s.push_str(&format!("{} JAIL CARD{}", jail, if jail > 1 { "S" } else { "" }));
+    }
+    if s.is_empty() {
         s = "NOTHING".to_string();
     }
     if s.chars().count() > 86 {
@@ -412,6 +442,8 @@ pub fn trade_propose(app: &mut App) {
             get: app.trade.get.clone(),
             cash_out: app.trade.cash_out,
             cash_in: app.trade.cash_in,
+            give_jail: app.trade.give_jail,
+            get_jail: app.trade.get_jail,
         });
         trade_clear(app);
         app.trade.await_resp = true;
@@ -419,7 +451,8 @@ pub fn trade_propose(app: &mut App) {
     }
     let err = {
         let g = app.game.as_ref().unwrap();
-        g.trade_error(from, to, &app.trade.give, &app.trade.get, app.trade.cash_out, app.trade.cash_in)
+        g.trade_error(from, to, &app.trade.give, &app.trade.get, app.trade.cash_out, app.trade.cash_in,
+            app.trade.give_jail, app.trade.get_jail)
     };
     if let Some(e) = err {
         app.game.as_mut().unwrap().log(format!("TRADE: {}", e));
@@ -429,11 +462,13 @@ pub fn trade_propose(app: &mut App) {
     if target_ai {
         let accept = {
             let g = app.game.as_ref().unwrap();
-            g.ai_trade_accepts(to, from, &app.trade.give, &app.trade.get, app.trade.cash_out, app.trade.cash_in)
+            g.ai_trade_accepts(to, from, &app.trade.give, &app.trade.get, app.trade.cash_out, app.trade.cash_in,
+                app.trade.give_jail, app.trade.get_jail)
         };
         let g = app.game.as_mut().unwrap();
         if accept {
-            g.exec_trade(from, to, &app.trade.give, &app.trade.get, app.trade.cash_out, app.trade.cash_in);
+            g.exec_trade(from, to, &app.trade.give, &app.trade.get, app.trade.cash_out, app.trade.cash_in,
+                app.trade.give_jail, app.trade.get_jail);
         } else {
             g.log(format!("{} DECLINES THE TRADE.", g.players[to].name));
         }
@@ -451,7 +486,8 @@ pub fn trade_finish(app: &mut App, accept: bool) {
     };
     let g = app.game.as_mut().unwrap();
     if accept {
-        g.exec_trade(from, to, &app.trade.give, &app.trade.get, app.trade.cash_out, app.trade.cash_in);
+        g.exec_trade(from, to, &app.trade.give, &app.trade.get, app.trade.cash_out, app.trade.cash_in,
+            app.trade.give_jail, app.trade.get_jail);
     } else {
         g.log(format!("{} DECLINES THE TRADE.", g.players[to].name));
     }
@@ -1262,7 +1298,7 @@ pub fn net_event(app: &mut App, ev: NetEvent) {
                 n.chat.drain(..k);
             }
         }
-        NetEvent::TradeOffer { from, give, get, cash_out, cash_in } => {
+        NetEvent::TradeOffer { from, give, get, cash_out, cash_in, give_jail, get_jail } => {
             // an offer for us: show it as a popup. If another popup is up,
             // hold it back until that one is gone (the server only ever
             // holds one pending offer at a time, so one slot is enough).
@@ -1270,8 +1306,8 @@ pub fn net_event(app: &mut App, ev: NetEvent) {
                 .and_then(|g| g.players.get(from).map(|p| p.name.clone()))
                 .unwrap_or_else(|| format!("PLAYER {}", from + 1));
             let (gives, wants) = (
-                offer_summary(&give, cash_out),
-                offer_summary(&get, cash_in),
+                offer_summary(&give, cash_out, give_jail),
+                offer_summary(&get, cash_in, get_jail),
             );
             let popup = NetPopup::TradeOffer {
                 seat: from,
@@ -1530,11 +1566,14 @@ impl App {
             build_cycle: 0,
             mort_menu: false,
             build_menu: false,
+            bld_scroll: 0,
             mort_sel: 0,
             rules: Rules::default(),
             rules_menu: false,
             opt_open: false,
             trade: TradeState::fresh(),
+            deed_pop: None,
+            last_seen_pos: None,
             net: NetState::fresh(),
             local_saved: None,
             resume_prompt_t: 0.0,
@@ -1613,6 +1652,19 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
             app.buy_wait += dt;
         }
         app.toss_t = (app.toss_t - dt).max(0.0);
+        // title-deed popup: the moment the current player's pawn stands on an
+        // unowned buyable space, its deed appears centre screen for one second
+        if let Some(g) = app.game.as_ref() {
+            let pos = g.players[g.current].pos;
+            if app.last_seen_pos != Some(pos) {
+                app.last_seen_pos = Some(pos);
+                let buyable = matches!(crate::game::BOARD[pos].kind,
+                    crate::game::TileKind::Property | crate::game::TileKind::Railroad | crate::game::TileKind::Utility);
+                if buyable && g.owner[pos].is_none() {
+                    app.deed_pop = Some((pos, app.time + 1.0));
+                }
+            }
+        }
         if let Some((pi, x, z, _)) = moving {
             app.last_move = Some((pi, x, z));
         }
@@ -2380,10 +2432,18 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     }
                     IHit::MortRow(k) => { app.mort_sel = k; }
                     IHit::BldClose => app.build_menu = false,
+                    IHit::BldUp => app.bld_scroll = app.bld_scroll.saturating_sub(1),
+                    IHit::BldDown => {
+                        let len = app.game.as_ref()
+                            .map(|g| g.build_menu_spaces(g.current).len()).unwrap_or(0);
+                        app.bld_scroll = (app.bld_scroll + 1)
+                            .min(len.saturating_sub(ui::ig::BLD_MAX_ROWS));
+                    }
                     IHit::BldPlus(k) | IHit::BldSell(k) => {
                         let plus = ihit == IHit::BldPlus(k);
+                        // visible row k -> absolute list position via the scroll
                         let s = match app.game.as_ref() {
-                            Some(g) => g.build_menu_spaces(g.current).get(k).copied(),
+                            Some(g) => g.build_menu_spaces(g.current).get(app.bld_scroll + k).copied(),
                             None => None,
                         };
                         if let Some(s) = s {
@@ -2536,6 +2596,7 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         let nv = (cur + delta as i64 * 50).clamp(0, max) as u32;
                         if side == 0 { app.trade.cash_out = nv; } else { app.trade.cash_in = nv; }
                     }
+                    IHit::TradeJail(side, dir) => trade_toggle_jail(app, side, dir),
                     IHit::TradeTgt(dir) => trade_cycle_target(app, dir),
                     IHit::TradePropose => trade_propose(app),
                     IHit::TradeCancel => trade_clear(app),
@@ -2631,8 +2692,23 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     app.build_menu = false;
                 } else if openable {
                     app.build_menu = true;
+                    app.bld_scroll = 0;
                     app.mort_menu = false;
                     app.opt_open = false;
+                }
+            }
+
+            // ---- build menu list scrolling (arrow keys; both clients map
+            // them, the native client also has on-screen up/down buttons) ----
+            if app.build_menu {
+                if inp.pressed_key(Key::Up) {
+                    app.bld_scroll = app.bld_scroll.saturating_sub(1);
+                }
+                if inp.pressed_key(Key::Down) {
+                    let len = app.game.as_ref()
+                        .map(|g| g.build_menu_spaces(g.current).len()).unwrap_or(0);
+                    app.bld_scroll = (app.bld_scroll + 1)
+                        .min(len.saturating_sub(ui::ig::BLD_MAX_ROWS));
                 }
             }
 
@@ -2711,9 +2787,11 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
             None => {
                 // rotating board as living backdrop behind the menu.
                 scene::set_lang(app.lang);
+                scene::set_time(app.time);
                 scene::build_scene(scene, &app.preview);
                 let cam = Camera::orbit([0.0, 0.0, 0.0], 21.5, 38.0, app.cam_azim * 0.5);
                 render::render(fb, zbuf, &cam, &scene, scene::board_textures(), W, H);
+                render::post_aa(fb, W, H);
                 let hover = match mpos {
                     Some((mx, my)) => ui::layout::hit(mx, my, app.count),
                     None => ui::Hit::None,
@@ -2788,6 +2866,7 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
             }
             Some(g) => {
                 scene::set_lang(g.language);
+                scene::set_time(app.time);
                 scene::build_scene_at(scene, g, moving);
                 let mut target = [0.0_f32, 0.1, 0.0];
                 let mut dist = app.cam_dist;
@@ -2798,6 +2877,7 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 }
                 let cam = Camera::orbit(target, dist, app.cam_elev, app.cam_azim);
                 render::render(fb, zbuf, &cam, &scene, scene::board_textures(), W, H);
+                render::post_aa(fb, W, H);
                 ui::draw_board_labels(fb, W, H, g, &cam, moving);
 
                 // hit state for the UI (computed above for clicks; recompute
@@ -2865,6 +2945,11 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 };
                 ui::draw_game_ui(fb, W, H, g, &prompt, my_turn_net, ihit, app.time, shoutbox_visible(&app), buy_showing,
                     auc_showing && auc_my_turn(&app));
+                if let Some((space, until)) = app.deed_pop {
+                    if app.time < until {
+                        ui::draw_deed_popup(fb, W, H, g, space);
+                    }
+                }
                 ui::draw_options_pill(fb, W, H, app.opt_open, ihit);
                 if app.opt_open {
                     ui::draw_options_menu(fb, W, H,
@@ -2882,7 +2967,7 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 // games hit this because the mortgage menu never opens there)
                 if app.build_menu {
                     if let Some(g) = app.game.as_ref() {
-                        ui::draw_build_menu(fb, W, H, g, ihit);
+                        ui::draw_build_menu(fb, W, H, g, ihit, app.bld_scroll);
                     }
                 }
                 if app.trade.open {
@@ -2896,6 +2981,10 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         get: &app.trade.get,
                         cash_out: app.trade.cash_out,
                         cash_in: app.trade.cash_in,
+                        give_jail: app.trade.give_jail,
+                        get_jail: app.trade.get_jail,
+                        your_jail: g.jail_cards(g.current) as u32,
+                        their_jail: g.jail_cards(tgt) as u32,
                         your_name: &g.players[g.current].name,
                         their_name: &g.players[tgt].name,
                         your_color: g.players[g.current].color,

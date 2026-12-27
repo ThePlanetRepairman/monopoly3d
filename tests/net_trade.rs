@@ -218,7 +218,7 @@ async fn network_trade_and_mortgage() {
     let cash_b_pre_trade = cash0_b;
 
     // --- 3) withdraw: offer goes to the target, proposer pulls it back ---
-    a.send(text(&C2S::TradePropose { to: 1, give: vec![p0], get: vec![], cash_out: 0, cash_in: 100 })).await.unwrap();
+    a.send(text(&C2S::TradePropose { to: 1, give: vec![p0], get: vec![], cash_out: 0, cash_in: 100, give_jail: 0, get_jail: 0 })).await.unwrap();
     let m = expect_offer(&mut b, "incoming offer").await;
     match m {
         S2C::TradeOffer { from, ref give, cash_in, .. } => {
@@ -242,7 +242,7 @@ async fn network_trade_and_mortgage() {
     }
 
     // --- 4) accept: same offer, target says yes, state must follow ---
-    a.send(text(&C2S::TradePropose { to: 1, give: vec![p0], get: vec![], cash_out: 0, cash_in: 100 })).await.unwrap();
+    a.send(text(&C2S::TradePropose { to: 1, give: vec![p0], get: vec![], cash_out: 0, cash_in: 100, give_jail: 0, get_jail: 0 })).await.unwrap();
     let m = expect_offer(&mut b, "incoming offer 2").await;
     assert!(matches!(m, S2C::TradeOffer { from: 0, .. }), "wrong offer: {}", serde_json::to_string(&m).unwrap());
     b.send(text(&C2S::TradeResp { ok: true })).await.unwrap();
@@ -260,7 +260,7 @@ async fn network_trade_and_mortgage() {
 
     // --- 5) rejections ---
     // seat 1 is not the current player: cannot propose
-    b.send(text(&C2S::TradePropose { to: 0, give: vec![], get: vec![], cash_out: 0, cash_in: 0 })).await.unwrap();
+    b.send(text(&C2S::TradePropose { to: 0, give: vec![], get: vec![], cash_out: 0, cash_in: 0, give_jail: 0, get_jail: 0 })).await.unwrap();
     let m = expect_err(&mut b, "not-your-turn reject").await;
     assert!(m.contains("not your turn"), "wrong err: {}", m);
     // seat 0 tries to mortgage the property that now belongs to seat 1
@@ -280,7 +280,7 @@ fn driver_action(g: &Game) -> Option<C2S> {
         panic!("game ended before the tradable state was reached");
     }
     let pl = &g.players[s];
-    if pl.in_jail && (pl.cash >= 50 || pl.jail_cards > 0) {
+    if pl.in_jail && (pl.cash >= 50 || g.jail_cards(s) > 0) {
         return Some(C2S::Act { a: "jail".into(), space: None });
     }
     match g.phase {
