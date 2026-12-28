@@ -175,12 +175,17 @@ fn draw_hose_frame(scene: &mut Scene) {
 
 /// Flat glow pad mapped to the rim band: `horiz` picks whether `a` runs along
 /// x (bottom/top) or along z (left/right); `b` is the depth into the band.
+/// The along-rim ends (`a0`/`a1`) are kept SQUARE and the depth ends rounded:
+/// neighbouring lit segments must butt seamlessly into a continuous light,
+/// so rounding the along-rim ends would open dark slivers at every joint.
 fn led_pad(scene: &mut Scene, horiz: bool, a0: f32, a1: f32, b0: f32, b1: f32,
            y: f32, r: f32, col: (u8, u8, u8)) {
+    // radius applies across the band only; along the rim the pad is square
+    // so adjacent pads share a full edge (r = 0 there).
     if horiz {
-        scene.rounded_rect(a0, b0, a1, b1, y, r, col);
+        scene.rounded_rect(a0, b0, a1, b1, y, 0.0, col);
     } else {
-        scene.rounded_rect(b0, a0, b1, a1, y, r, col);
+        scene.rounded_rect(b0, a0, b1, a1, y, 0.0, col);
     }
 }
 
@@ -190,7 +195,10 @@ fn led_pad(scene: &mut Scene, horiz: bool, a0: f32, a1: f32, b0: f32, b1: f32,
 /// colour (owner / token / blink mix), `pulse` in 0..1.
 fn draw_led_segment(scene: &mut Scene, i: usize, c: (u8, u8, u8), pulse: f32) {
     let (x0, z0, x1, z1) = tile_world(i);
-    const G: f32 = 0.05; // inset along the tile direction
+    // No inset along the rim: segments run tile-edge to tile-edge so a run of
+    // lit tiles reads as one continuous light (previously G=0.05 plus the
+    // rounded ends left a dark sliver at every joint).
+    const G: f32 = 0.0;
     let mixc = |f: f32| -> (u8, u8, u8) {
         (
             (BASE_DARK.0 as f32 + (c.0 as f32 - BASE_DARK.0 as f32) * f) as u8,
@@ -252,12 +260,14 @@ fn draw_led_segment(scene: &mut Scene, i: usize, c: (u8, u8, u8), pulse: f32) {
             let (za3, zb3) = (mp(5.532, sz), mp(5.607, sz));
             let (xa4, xb4) = (mp(HOSE_IN, sx), mp(5.660, sx));
             let (za4, zb4) = (mp(HOSE_IN, sz), mp(5.660, sz));
-            scene.rounded_rect(xa.min(xb), za.min(zb), xa.max(xb), za.max(zb), 0.126, 0.03, mixc(0.22));
-            scene.rounded_rect(x2a.min(x2b), z2a.min(z2b), x2a.max(x2b), z2a.max(z2b), 0.128, 0.03, mixc(0.48));
+            // corner pads: square on the rim-facing sides so they meet the
+            // adjacent side-tile segments without a dark sliver (r = 0)
+            scene.rounded_rect(xa.min(xb), za.min(zb), xa.max(xb), za.max(zb), 0.126, 0.0, mixc(0.22));
+            scene.rounded_rect(x2a.min(x2b), z2a.min(z2b), x2a.max(x2b), z2a.max(z2b), 0.128, 0.0, mixc(0.48));
             scene.rounded_tube(xa3.min(xb3), za3.min(zb3), xa3.max(xb3), za3.max(zb3),
                 BASE_TOP, BASE_TOP + 0.034, 0.028, core);
             scene.rounded_rect(xa4.min(xb4), za4.min(zb4), xa4.max(xb4), za4.max(zb4),
-                HOSE_H + 0.003, 0.02, mixc(0.30));
+                HOSE_H + 0.003, 0.0, mixc(0.30));
         }
     }
 }

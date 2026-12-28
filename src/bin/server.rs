@@ -185,12 +185,28 @@ async fn serve_http(mut stream: TcpStream, first_head: Vec<u8>) {
             _ => ("404 Not Found", "text/plain; charset=utf-8", b"404 - the browser client lives at /\n"),
         };
         let conn = if keep_alive { "keep-alive" } else { "close" };
-        let mut resp = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        resp.extend_from_slice(body);
+        // Browsers heuristic-cache extensionless/embedded assets aggressively;
+        // a stale wasm once made a fix invisible for a whole session. Force
+        // revalidation: every asset carries an ETag (version + length) and
+        // Cache-Control: no-cache, so a returning browser either gets a cheap
+        // 304 or the current bytes - never an old build.
+        let etag = format!("\"{}-{}\"", env!("CARGO_PKG_VERSION"), body.len());
+        let head_l = String::from_utf8_lossy(&head.to_ascii_lowercase()).into_owned();
+        let revalidate = head_l.contains(&etag.to_lowercase());
+        let resp = if revalidate && !body.is_empty() {
+            format!(
+                "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: no-cache\r\nConnection: {conn}\r\n\r\n"
+            )
+            .into_bytes()
+        } else {
+            let mut r = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nETag: {etag}\r\nCache-Control: no-cache\r\nConnection: {conn}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            r.extend_from_slice(body);
+            r
+        };
         if stream.write_all(&resp).await.is_err() {
             break;
         }

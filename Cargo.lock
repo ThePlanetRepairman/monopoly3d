@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "monopoly3d"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "flate2",
  "futures-util",

@@ -381,7 +381,8 @@ pub fn project(p: [f32; 3], cam: &Camera, w: usize, h: usize) -> Option<(f32, f3
     let f = 1.0 / (cam.fov * 0.5).tan();
     let iz = f / z;
     let hh = h as f32 * 0.5;
-    Some((w as f32 * 0.5 + dot(d, right) * iz * hh, hh - dot(d, up) * iz * hh, z))
+    Some((w as f32 * 0.5 - VIEW_SHIFT_X + dot(d, right) * iz * hh,
+         hh - dot(d, up) * iz * hh, z))
 }
 
 struct CamV {
@@ -402,6 +403,83 @@ fn norm(a: [f32; 3]) -> [f32; 3] {
 }
 
 const NEAR: f32 = 0.2;
+
+/// The right-hand UI panel covers the last ~340 px. The 3D view is panned
+/// left so the board's centre lands in the centre of the *visible* scene
+/// (screen centre 640 vs visible-band centre ~470 at the 1280-wide canvas).
+/// Applied at every projection site - rasterizer and project() - so board,
+/// labels and sheen stay aligned. The sky (stars/clouds) is unaffected.
+pub const VIEW_SHIFT_X: f32 = 170.0;
+
+/// Seconds since first use (wasm-safe: Instant exists in both targets).
+fn sky_time() -> f32 {
+    // dev-shot hook: MONO_T shifts the sky clock so cloud drift can be
+    // compared between two runs without waiting real minutes
+    static OFFSET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let off = *OFFSET.get_or_init(|| {
+        std::env::var("MONO_T").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)
+    });
+    thread_local! {
+        static T0: std::time::Instant = std::time::Instant::now();
+    }
+    T0.with(|t0| t0.elapsed().as_secs_f32() + off)
+}
+
+/// Drifting moonlit clouds: four clusters of soft elliptical puffs sliding
+/// left-to-right across the sky, silver-lit on their top edge fading into
+/// blue-grey underneath. Purely decorative, drawn right after the background
+/// blit; the table and board overdraw them. Positions wrap with margin so
+/// puffs slide in and out smoothly.
+const CLOUDS: [(f32, f32, f32, [(f32, f32, f32); 4]); 4] = [
+    (100.0, 90.0, 6.5,
+     [(0.0, 0.0, 95.0), (70.0, 14.0, 70.0), (-72.0, 18.0, 62.0), (24.0, -26.0, 58.0)]),
+    (520.0, 46.0, 4.0,
+     [(0.0, 0.0, 78.0), (58.0, 10.0, 56.0), (-56.0, 12.0, 50.0), (10.0, -20.0, 44.0)]),
+    (900.0, 130.0, 8.0,
+     [(0.0, 0.0, 88.0), (66.0, 12.0, 62.0), (-64.0, 16.0, 58.0), (30.0, -22.0, 50.0)]),
+    (1180.0, 70.0, 5.2,
+     [(0.0, 0.0, 70.0), (52.0, 8.0, 50.0), (-50.0, 12.0, 46.0), (16.0, -18.0, 40.0)]),
+];
+
+fn draw_clouds(fb: &mut [u32], w: usize, h: usize, t: f32) {
+    let span = w as f32 + 600.0;
+    for &(x0, y, speed, ref blobs) in &CLOUDS {
+        let cx0 = (x0 + t * speed) % span - 300.0;
+        for &(bx, by, br) in blobs {
+            let cx = cx0 + bx;
+            let cy = y + by;
+            let r = br.max(1.0);
+            let x0i = ((cx - r).floor().max(0.0)) as i32;
+            let x1i = ((cx + r).ceil().min(w as f32)) as i32;
+            let y0i = ((cy - r).floor().max(0.0)) as i32;
+            let y1i = ((cy + r).ceil().min(h as f32)) as i32;
+            if x1i <= x0i || y1i <= y0i { continue; }
+            for py in y0i..y1i {
+                let ny = (py as f32 + 0.5 - cy) / r;
+                // moonlit factor: bright at the puff's top edge, dim below
+                let moon = (0.5 - ny * 0.55).clamp(0.0, 1.0);
+                let cr = 34.0 + moon * 116.0;
+                let cg = 40.0 + moon * 128.0;
+                let cb = 62.0 + moon * 136.0;
+                for px in x0i..x1i {
+                    let nx = (px as f32 + 0.5 - cx) / r;
+                    let d2 = nx * nx + ny * ny;
+                    if d2 >= 1.0 { continue; }
+                    let fall = 1.0 - d2;
+                    let a = fall * fall * 0.42;
+                    let i = (py as usize) * w + px as usize;
+                    let p = fb[i];
+                    let pr = ((p >> 16) & 255) as f32;
+                    let pg = ((p >> 8) & 255) as f32;
+                    let pb = (p & 255) as f32;
+                    fb[i] = (((pr + (cr - pr) * a) as u32) << 16)
+                        | (((pg + (cg - pg) * a) as u32) << 8)
+                        | ((pb + (cb - pb) * a) as u32);
+                }
+            }
+        }
+    }
+}
 
 /// Subtle glossy sheen for a surface with normal `n` at screen pixel (fx, fy).
 /// Blinn half-vector between the key light and the eye ray; used sparingly
@@ -442,7 +520,7 @@ fn background(w: usize, h: usize) -> &'static [u32] {
             let wf = w as f32;
             let hf = h as f32;
             // glow centre: above and slightly behind the board
-            let gx = wf * 0.5;
+            let gx = wf * 0.5 - VIEW_SHIFT_X;
             let gy = hf * 0.30;
             let grx = wf * 0.62;
             let gry = hf * 0.62;
@@ -471,6 +549,31 @@ fn background(w: usize, h: usize) -> &'static [u32] {
                     v[y * w + x] = (r << 16) | (g << 8) | bl;
                 }
             }
+            // sprinkled stars: deterministic scatter over the upper sky,
+            // a few brighter ones with a tiny cross glint. Baked once with
+            // the gradient (resize-only cost); the blit stays a memcpy.
+            let mut hs: u64 = 0x9E3779B97F4A7C15;
+            let mut next = || {
+                hs ^= hs << 13; hs ^= hs >> 7; hs ^= hs << 17;
+                hs
+            };
+            for i in 0..170 {
+                let sx = (next() % (w as u64)) as usize;
+                let sy = (next() % (hf * 0.55) as u64) as usize;
+                let bright = 70 + (next() % 170) as u32;
+                v[sy * w + sx] = (bright << 16) | (bright << 8) | bright;
+                if i % 14 == 0 && bright > 150 {
+                    for &(ox, oy) in &[(1, 0), (2, 0), (0, 1), (0, 2), (0, -1), (0, -2)] {
+                        let gx2 = sx as i64 + ox;
+                        let gy2 = sy as i64 + oy;
+                        if gx2 >= 0 && gx2 < w as i64 && gy2 >= 0 && gy2 < h as i64 {
+                            let dim = bright / 2;
+                            v[gy2 as usize * w + gx2 as usize] =
+                                (dim << 16) | (dim << 8) | dim;
+                        }
+                    }
+                }
+            }
             *b = (w, h, v);
         }
         // The cache never removes entries (same pattern as scene.rs board
@@ -485,6 +588,7 @@ fn background(w: usize, h: usize) -> &'static [u32] {
 pub fn render(fb: &mut [u32], zbuf: &mut [f32], cam: &Camera, scene: &Scene, texes: &[Texture], w: usize, h: usize) {
     // backdrop: cached gradient + spotlight glow + vignette (rebuilt only on resize)
     fb.copy_from_slice(background(w, h));
+    draw_clouds(fb, w, h, sky_time());
     for z in zbuf.iter_mut() { *z = f32::MAX; }
 
     let fwd = norm(sub(cam.target, cam.eye));
@@ -493,7 +597,7 @@ pub fn render(fb: &mut [u32], zbuf: &mut [f32], cam: &Camera, scene: &Scene, tex
     let cv = CamV { right, up, fwd, eye: cam.eye };
 
     let f = 1.0 / (cam.fov * 0.5).tan();
-    let hw = w as f32 * 0.5;
+    let hw = w as f32 * 0.5 - VIEW_SHIFT_X;
     let hh = h as f32 * 0.5;
 
     let light = norm(LIGHT);
