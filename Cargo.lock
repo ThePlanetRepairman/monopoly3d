@@ -499,8 +499,9 @@ dependencies = [
 
 [[package]]
 name = "monopoly3d"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
+ "flate2",
  "futures-util",
  "js-sys",
  "minifb",

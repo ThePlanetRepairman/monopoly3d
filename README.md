@@ -11,20 +11,20 @@ a table on your LAN / over the internet and let anyone join from a browser.
 
 No Rust toolchain, no build step. Download, `chmod +x <file>`, run:
 
-* **[monopoly3d-x86_64-linux-v0.8.5](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.5/monopoly3d-x86_64-linux-v0.8.5)** (~54 MB) —
+* **[monopoly3d-x86_64-linux-v0.8.6](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.6/monopoly3d-x86_64-linux-v0.8.6)** (~8 MB) —
   the game client for x86-64 Linux (Intel or AMD). Solo vs the computer,
   hotseat, or join any server.
-* **[monopoly3d-server-x86_64-linux-v0.8.5](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.5/monopoly3d-server-x86_64-linux-v0.8.5)** (~20 MB) —
+* **[monopoly3d-server-x86_64-linux-v0.8.6](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.6/monopoly3d-server-x86_64-linux-v0.8.6)** (~13 MB) —
   the dedicated server for x86-64 Linux. Hosts online games **and serves
   the whole browser client**: players just open
   `http://your-machine:7777/` — zero install for them.
-* **[monopoly3d-server-aarch64-linux-v0.8.5](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.5/monopoly3d-server-aarch64-linux-v0.8.5)** (~19 MB) —
+* **[monopoly3d-server-aarch64-linux-v0.8.6](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.6/monopoly3d-server-aarch64-linux-v0.8.6)** (~12 MB) —
   the same server for ARM64 Linux (Raspberry Pi 4/5 with 64-bit OS, ARM
   cloud instances, ...).
 
-Why so large? The client embeds the four language board textures at compile
-time; the server embeds the entire browser client. Both are stripped and
-self-contained — no libraries to install.
+Self-contained by design: the client embeds all four language board prints
+(zlib-compressed at compile time, ~1.2 MB each) and the server embeds the
+entire browser client. Both are stripped — no libraries to install.
 
 Every version ever built stays on the
 [releases page](https://github.com/ThePlanetRepairman/monopoly3d/releases);
@@ -46,7 +46,8 @@ http://your-server:7777/
 
 The page pre-fills the server address, so **CONNECT** works with one click.
 The browser client is the full game: menus, lobby, rules, trades, auctions,
-shoutbox - it shares every line of game code with the native client.
+shoutbox - it shares every line of game code with the native client, board
+prints (US, NL, UK, DE) included.
 
 ## Playing while you wait
 

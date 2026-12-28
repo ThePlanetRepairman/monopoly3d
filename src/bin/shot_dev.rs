@@ -2,12 +2,23 @@
 //! PPM file, no window and no menu clicking. Usage:
 //!   cargo run --release --bin shot_dev [out.ppm]
 //! Then: convert out.ppm out.png
-use monopoly3d_lib::{game::{Game, Kind}, render::{render, Camera, Scene}, scene};
+use monopoly3d_lib::{game::{Game, Kind, Language}, render::{render, Camera, Scene}, scene};
 
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "shot.ppm".to_string());
     let (w, h) = (1121usize, 666usize);
-    let mut g = Game::new([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 4, 42);
+    // MONO_LANG=nl|uk|de picks the board print, same as the main binary's
+    // screenshot mode, so every language board can be eyeballed headless.
+    let lang = std::env::var("MONO_LANG").ok()
+        .and_then(|s| match s.as_str() {
+            "nl" => Some(Language::Dutch),
+            "uk" => Some(Language::British),
+            "de" => Some(Language::German),
+            _ => Some(Language::English),
+        })
+        .unwrap_or_default();
+    let mut g = Game::new_lang([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 4, 42, lang);
+    scene::set_lang(lang);
     // forced mid-game state: ownership across groups, a house stack, a hotel,
     // a mortgage, and one contest (player 1 standing on player 0's property)
     g.owner[1] = Some(0);

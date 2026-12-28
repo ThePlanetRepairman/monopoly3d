@@ -23,24 +23,25 @@ fn cur_time() -> f32 {
     CUR_TIME.with(|c| c.get())
 }
 
-/// The four language boards are embedded at compile time. The running game
-/// therefore never reads `assets/` from disk: no working-directory
-/// dependence, no stale or missing file, and the light-green four-language
-/// prints are the ONLY boards this game can show. The old dark-green
-/// procedural fallback has been removed for good.
-static BOARD_US: &[u8] = include_bytes!("../assets/board_us.raw");
-// The browser build embeds only the English board to keep first-load weight
-// down; the other languages will arrive as fetched, compressed assets.
-#[cfg(not(target_arch = "wasm32"))]
-static BOARD_NL: &[u8] = include_bytes!("../assets/board_nl.raw");
-#[cfg(not(target_arch = "wasm32"))]
-static BOARD_UK: &[u8] = include_bytes!("../assets/board_uk.raw");
-#[cfg(not(target_arch = "wasm32"))]
-static BOARD_DE: &[u8] = include_bytes!("../assets/board_de.raw");
+/// The four language boards are embedded at compile time, zlib-compressed
+/// (each ~12 MB raw print becomes ~1.2 MB) and inflated into a texture the
+/// first time a language is used, then cached. Every build - native AND the
+/// browser client - can show all four prints, and the binaries stay small
+/// instead of carrying 48 MB of raw pixels.
+static BOARD_US_Z: &[u8] = include_bytes!("../assets/board_us.raw.z");
+static BOARD_NL_Z: &[u8] = include_bytes!("../assets/board_nl.raw.z");
+static BOARD_UK_Z: &[u8] = include_bytes!("../assets/board_uk.raw.z");
+static BOARD_DE_Z: &[u8] = include_bytes!("../assets/board_de.raw.z");
 
 const BOARD_DIM: usize = 2048;
 
-fn tex_from(bytes: &'static [u8]) -> Texture {
+fn tex_from(z: &'static [u8]) -> Texture {
+    let mut bytes = Vec::with_capacity(BOARD_DIM * BOARD_DIM * 3);
+    std::io::Read::read_to_end(
+        &mut flate2::read::ZlibDecoder::new(z),
+        &mut bytes,
+    )
+    .expect("embedded board asset is corrupt");
     assert_eq!(
         bytes.len(),
         BOARD_DIM * BOARD_DIM * 3,
@@ -57,16 +58,11 @@ fn tex_from(bytes: &'static [u8]) -> Texture {
 }
 
 pub fn board_texture_for(lang: Language) -> &'static Texture {
-    #[cfg(target_arch = "wasm32")]
-    let _ = lang; // browser skeleton shows the English board only
-    #[cfg(target_arch = "wasm32")]
-    let (key, bytes): (&'static str, &'static [u8]) = ("board_us", BOARD_US);
-    #[cfg(not(target_arch = "wasm32"))]
     let (key, bytes): (&'static str, &'static [u8]) = match lang {
-        Language::English => ("board_us", BOARD_US),
-        Language::Dutch => ("board_nl", BOARD_NL),
-        Language::British => ("board_uk", BOARD_UK),
-        Language::German => ("board_de", BOARD_DE),
+        Language::English => ("board_us", BOARD_US_Z),
+        Language::Dutch => ("board_nl", BOARD_NL_Z),
+        Language::British => ("board_uk", BOARD_UK_Z),
+        Language::German => ("board_de", BOARD_DE_Z),
     };
     if !BOARD_TEX.with(|c| c.borrow().contains_key(key)) {
         BOARD_TEX.with(|c| c.borrow_mut().insert(key, tex_from(bytes)));
