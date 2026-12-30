@@ -62,7 +62,7 @@ fn main() {
     monopoly3d_lib::render::post_aa(&mut fb, w, h);
     // overlay the in-game UI so the deed panel can be checked offline too
     monopoly3d_lib::ui::draw_game_ui(&mut fb, w, h, &g, "YOUR TURN", true,
-        monopoly3d_lib::ui::IHit::None, 1.0, false, false, false);
+        monopoly3d_lib::ui::IHit::None, 1.0, false, false, false, None);
 
     let mut buf = Vec::with_capacity(w * h * 3 + 64);
     buf.extend_from_slice(format!("P6\n{} {}\n255\n", w, h).as_bytes());

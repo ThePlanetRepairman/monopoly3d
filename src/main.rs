@@ -221,7 +221,7 @@ fn net_shots(prefix: &str) {
         render::render(&mut fb, &mut zbuf, &cam2, &scene2, scene::board_textures(), W, H);
         ui::draw_board_labels(&mut fb, W, H, &g, &cam2, None);
         let prompt = prompt_for(&g, true);
-        ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false);
+        ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false, None);
         ui::draw_net_strip(&mut fb, W, H, "NETWORK: 'FRIDAY NIGHT' - WAITING FOR PLAYERS (2/3)", 0.35);
         png::write_png(&format!("{}_strip.png", prefix), W, H, &to_rgb(&fb));
     }
@@ -290,7 +290,7 @@ fn build_shot(path: &str) {
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
     let prompt = prompt_for(&g, true);
-    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false);
+    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false, None);
     ui::draw_build_menu(&mut fb, W, H, &g, IHit::None, 0);
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {}", path);
@@ -327,7 +327,7 @@ fn screenshot(path: &str) {
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
     let prompt = prompt_for(&g, true);
-    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false);
+    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false, None);
 
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {}", path);
@@ -358,7 +358,7 @@ fn screenshot_buy(path: &str) {
     let mut zbuf = vec![f32::MAX; W * H];
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
-    ui::draw_game_ui(&mut fb, W, H, &g, "", true, IHit::None, 0.0, true, true, false);
+    ui::draw_game_ui(&mut fb, W, H, &g, "", true, IHit::None, 0.0, true, true, false, None);
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {}", path);
 }
@@ -413,7 +413,7 @@ fn screenshot_rules(path: &str) {
         let mut zbuf = vec![f32::MAX; W * H];
         render::render(&mut fb, &mut zbuf, &cam, &scene2, scene::board_textures(), W, H);
         ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
-        ui::draw_game_ui(&mut fb, W, H, &g, "", true, IHit::AucBid(10), 0.35, false, false, true);
+        ui::draw_game_ui(&mut fb, W, H, &g, "", true, IHit::AucBid(10), 0.35, false, false, true, None);
         png::write_png(&format!("{}_auction.png", prefix), W, H, &to_rgb(&fb));
     }
     println!("wrote {}_menu.png / {}_lobby.png / {}_auction.png", prefix, prefix, prefix);
@@ -438,7 +438,7 @@ fn screenshot_toss(path: &str) {
     let mut zbuf = vec![f32::MAX; W * H];
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
-    ui::draw_game_ui(&mut fb, W, H, &g, &note, true, IHit::None, 0.0, true, true, false);
+    ui::draw_game_ui(&mut fb, W, H, &g, &note, true, IHit::None, 0.0, true, true, false, None);
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {} (pill: '{}')", path, note);
 }
@@ -565,6 +565,7 @@ mod rules_hit_tests {
             net_panel: false, np_host: false, np_started: false,
             np_active: false, np_humans: 0, rules_menu: true, auc: false,
             roll_pill: false, roll_text: String::new(),
+            deed_rects: Vec::new(), player_cards: Vec::new(), inspect_rect: None,
         };
         for i in 0..ig::RULES_ROWS {
             let (x, y, rw, rh) = ig::rules_row(i, w, h);
@@ -593,6 +594,7 @@ mod rules_hit_tests {
             net_panel: false, np_host: false, np_started: false,
             np_active: false, np_humans: 0, rules_menu: false, auc: false,
             roll_pill: true, roll_text: text.to_string(),
+            deed_rects: Vec::new(), player_cards: Vec::new(), inspect_rect: None,
         };
         // centre of the painted pill answers a roll
         assert_eq!(ig::hit(x + rw / 2, y + rh / 2, &c_on), IHit::Roll);

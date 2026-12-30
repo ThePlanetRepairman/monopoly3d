@@ -9,7 +9,11 @@ fn main() {
     let (w, h) = (1000usize, 666usize);
     let mut g = Game::new_lang([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 4, 7, Language::English);
     // player 0 owns a spread of groups + rails + a utility, with buildings
-    for &s in &[1usize, 3, 6, 8, 9, 11, 13, 14] { g.owner[s] = Some(0); }
+    // 1,3 = brown (2-card group, full); 6,8,9 = light blue; 11,13,14 = pink
+    // (3-card groups, full); 19 = orange LAST only (must tilt RIGHT +25);
+    // 23,24 = red slots 2+3 (middle straight + last right); 26 = yellow
+    // FIRST only (-25 left); 39 = dark blue LAST only (+18 right)
+    for &s in &[1usize, 3, 6, 8, 9, 11, 13, 14, 19, 23, 24, 26, 39] { g.owner[s] = Some(0); }
     g.houses[6] = 2; g.houses[8] = 3; g.mortgaged[14] = true;
     g.owner[5] = Some(0); g.owner[15] = Some(0); g.owner[12] = Some(0);
     // partner 1 owns a little so the trade menu has content
@@ -22,7 +26,7 @@ fn main() {
     let fill = |fb: &mut Vec<u32>| { for p in fb.iter_mut() { *p = 0x101422; } };
     fill(&mut fb);
     if which == "all" || which == "panel" {
-        ui::draw_game_ui(&mut fb, w, h, &g, "YOUR TURN", true, ui::IHit::None, 0.0, false, false, false);
+        ui::draw_game_ui(&mut fb, w, h, &g, "YOUR TURN", true, ui::IHit::None, 0.0, false, false, false, None);
     }
     if which == "all" || which == "popup" {
         ui::draw_deed_popup(&mut fb, w, h, &g, 1);
@@ -30,7 +34,7 @@ fn main() {
     if which == "all" || which == "popuprail" {
         let mut fb2 = vec![0u32; w * h];
         for p in fb2.iter_mut() { *p = 0x101422; }
-        ui::draw_game_ui(&mut fb2, w, h, &g, "YOUR TURN", true, ui::IHit::None, 0.0, false, false, false);
+        ui::draw_game_ui(&mut fb2, w, h, &g, "YOUR TURN", true, ui::IHit::None, 0.0, false, false, false, None);
         ui::draw_deed_popup(&mut fb2, w, h, &g, 25);
         fb = fb2;
     }

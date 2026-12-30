@@ -260,6 +260,13 @@ pub struct App {
     /// title-deed popup (space, app.time it expires) shown for one second
     /// when the current player lands on an unowned buyable space
     pub deed_pop: Option<(usize, f32)>,
+    /// When Some(player), the deeds panel shows that player's deeds instead
+    /// of the current player's. Set by clicking a player card in the panel.
+    pub deed_view: Option<usize>,
+    /// When Some(space), a large deed popup is shown on the left side of
+    /// the screen. Toggled by clicking a deed card in the panel, or by
+    /// clicking the popup itself to dismiss it.
+    pub deed_inspect: Option<usize>,
     /// previous position of the current player, to detect landings
     pub last_seen_pos: Option<usize>,
     pub net: NetState,
@@ -807,6 +814,7 @@ pub fn rules_menu_hitctx(app: &App, panel: bool) -> ui::HitCtx {
         trade: false, trade_await: false, trade_rows: 0,
         net_popup: false, net_panel: panel, rules_menu: true, auc: false,
         roll_pill: false, roll_text: String::new(),
+        deed_rects: Vec::new(), player_cards: Vec::new(), inspect_rect: None,
         np_host: app.net.host, np_started: app.net.started,
         np_active: app.net.net_active,
         np_humans: ui::lobby_humans(&app.net.lobby),
@@ -1573,6 +1581,8 @@ impl App {
             opt_open: false,
             trade: TradeState::fresh(),
             deed_pop: None,
+            deed_view: None,
+            deed_inspect: None,
             last_seen_pos: None,
             net: NetState::fresh(),
             local_saved: None,
@@ -2351,6 +2361,19 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 // a roll and no modal/animation is on top of it
                 roll_pill: roll_prompt.is_roll,
                 roll_text: roll_prompt.text.clone(),
+                deed_rects: app.game.as_ref().map(|g| {
+                    let owner = app.deed_view.unwrap_or(g.current);
+                    let layout = ui::deed_panel_layout(g, owner, W, H);
+                    layout.cards.iter().map(|r| (r.x, r.y, r.w, r.h, r.space)).collect()
+                }).unwrap_or_default(),
+                player_cards: app.game.as_ref().map(|g| {
+                    (0..g.players.len()).map(|i| ui::player_card_rect(W, H, i)).collect()
+                }).unwrap_or_default(),
+                inspect_rect: if app.deed_inspect.is_some() {
+                    Some(ui::deed_inspect_rect(W, H))
+                } else {
+                    None
+                },
                 np_host: app.net.host,
                 np_started: app.net.started,
                 np_active: app.net.net_active,
@@ -2398,6 +2421,35 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         } else if let Some(g) = app.game.as_mut() {
                             g.pass_buy();
                         }
+                    }
+                    IHit::DeedCard(space) => {
+                        // during my turn: click a deed in the panel -> left-side popup
+                        if let Some(g) = app.game.as_ref() {
+                            let my_turn = !g.players[g.current].is_ai();
+                            if my_turn && app.deed_inspect == Some(space) {
+                                app.deed_inspect = None; // click again to dismiss
+                            } else if my_turn {
+                                app.deed_inspect = Some(space);
+                            }
+                        }
+                    }
+                    IHit::PlayerCard(player) => {
+                        // during my turn: click another player -> show their deeds
+                        if let Some(g) = app.game.as_ref() {
+                            let my_turn = !app.net.net_active || g.current == app.net.seat;
+                            if my_turn {
+                                if app.deed_view == Some(player) {
+                                    app.deed_view = None; // back to current player
+                                } else {
+                                    app.deed_view = Some(player);
+                                }
+                                app.deed_inspect = None; // close popup when switching
+                            }
+                        }
+                    }
+                    IHit::DeedInspect => {
+                        // click the popup itself to dismiss
+                        app.deed_inspect = None;
                     }
                     IHit::EndTurn => {
                         let my = {
@@ -2912,6 +2964,19 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     // animation / buy / trade / popup cases the draw code checks)
                     roll_pill: roll_prompt.is_roll,
                     roll_text: roll_prompt.text.clone(),
+                    deed_rects: app.game.as_ref().map(|g| {
+                        let owner = app.deed_view.unwrap_or(g.current);
+                        let layout = ui::deed_panel_layout(g, owner, W, H);
+                        layout.cards.iter().map(|r| (r.x, r.y, r.w, r.h, r.space)).collect()
+                    }).unwrap_or_default(),
+                    player_cards: app.game.as_ref().map(|g| {
+                        (0..g.players.len()).map(|i| ui::player_card_rect(W, H, i)).collect()
+                    }).unwrap_or_default(),
+                    inspect_rect: if app.deed_inspect.is_some() {
+                        Some(ui::deed_inspect_rect(W, H))
+                    } else {
+                        None
+                    },
                     np_host: app.net.host,
                     np_started: app.net.started,
                     np_active: app.net.net_active,
@@ -2944,11 +3009,15 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     prompt_for(g, my_turn_net)
                 };
                 ui::draw_game_ui(fb, W, H, g, &prompt, my_turn_net, ihit, app.time, shoutbox_visible(&app), buy_showing,
-                    auc_showing && auc_my_turn(&app));
+                    auc_showing && auc_my_turn(&app), app.deed_view);
                 if let Some((space, until)) = app.deed_pop {
                     if app.time < until {
                         ui::draw_deed_popup(fb, W, H, g, space);
                     }
+                }
+                // left-side inspect popup: shown when a deed card is clicked
+                if let Some(space) = app.deed_inspect {
+                    ui::draw_deed_popup_at(fb, W, H, g, space, ui::deed_inspect_rect(W, H), true);
                 }
                 ui::draw_options_pill(fb, W, H, app.opt_open, ihit);
                 if app.opt_open {
