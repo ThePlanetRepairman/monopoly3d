@@ -179,7 +179,7 @@ fn draw_hose_frame(scene: &mut Scene) {
 /// neighbouring lit segments must butt seamlessly into a continuous light,
 /// so rounding the along-rim ends would open dark slivers at every joint.
 fn led_pad(scene: &mut Scene, horiz: bool, a0: f32, a1: f32, b0: f32, b1: f32,
-           y: f32, r: f32, col: (u8, u8, u8)) {
+           y: f32, _r: f32, col: (u8, u8, u8)) {
     // radius applies across the band only; along the rim the pad is square
     // so adjacent pads share a full edge (r = 0 there).
     if horiz {
@@ -560,7 +560,6 @@ pub fn build_scene_at(scene: &mut Scene, g: &Game, moving: Option<(usize, f32, f
     // tiles: houses, (surface art comes from the texture; ownership is shown
     // by the rim LED segments, not by rings on the print)
     for i in 0..40 {
-        let (x0, z0, x1, z1) = tile_world(i);
         let t = &BOARD[i];
 
         // houses / hotel

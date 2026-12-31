@@ -2362,12 +2362,13 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 roll_pill: roll_prompt.is_roll,
                 roll_text: roll_prompt.text.clone(),
                 deed_rects: app.game.as_ref().map(|g| {
-                    let owner = app.deed_view.unwrap_or(g.current);
+                    let owner = app.deed_view.unwrap_or(g.current).min(g.players.len() - 1);
                     let layout = ui::deed_panel_layout(g, owner, W, H);
                     layout.cards.iter().map(|r| (r.x, r.y, r.w, r.h, r.space)).collect()
                 }).unwrap_or_default(),
                 player_cards: app.game.as_ref().map(|g| {
-                    (0..g.players.len()).map(|i| ui::player_card_rect(W, H, i)).collect()
+                    let owner = app.deed_view.unwrap_or(g.current).min(g.players.len() - 1);
+                    ui::player_card_rects(g, owner, W, H)
                 }).unwrap_or_default(),
                 inspect_rect: if app.deed_inspect.is_some() {
                     Some(ui::deed_inspect_rect(W, H))
@@ -2965,12 +2966,13 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     roll_pill: roll_prompt.is_roll,
                     roll_text: roll_prompt.text.clone(),
                     deed_rects: app.game.as_ref().map(|g| {
-                        let owner = app.deed_view.unwrap_or(g.current);
+                        let owner = app.deed_view.unwrap_or(g.current).min(g.players.len() - 1);
                         let layout = ui::deed_panel_layout(g, owner, W, H);
                         layout.cards.iter().map(|r| (r.x, r.y, r.w, r.h, r.space)).collect()
                     }).unwrap_or_default(),
                     player_cards: app.game.as_ref().map(|g| {
-                        (0..g.players.len()).map(|i| ui::player_card_rect(W, H, i)).collect()
+                        let owner = app.deed_view.unwrap_or(g.current).min(g.players.len() - 1);
+                        ui::player_card_rects(g, owner, W, H)
                     }).unwrap_or_default(),
                     inspect_rect: if app.deed_inspect.is_some() {
                         Some(ui::deed_inspect_rect(W, H))

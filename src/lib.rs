@@ -9,14 +9,16 @@ pub mod boardtex;
 /// cached on demand, with box downscale and rotated blit for the panel fan.
 pub mod deeds;
 
-/// Wall-clock / entropy seed for a fresh game.
-///
-/// std's `SystemTime::now()` is NOT implemented on wasm32-unknown-unknown:
-/// it panics with "time not implemented on this platform". That panic used
-/// to trap mid-frame whenever a game was started in the browser (the seed
-/// line in the start-menu handler), and with the old RefCell shell the
-/// stuck borrow flag froze the whole client. The wasm shell feeds wall-clock
-/// milliseconds in via `feed_wall_ms`; native targets keep the OS clock.
+// Wall-clock / entropy source for a fresh game and the sky clock.
+//
+// std's `SystemTime::now()` and `Instant::now()` are NOT implemented on
+// wasm32-unknown-unknown: they panic with "time not implemented on this
+// platform". Those panics trapped the browser client mid-frame (the game
+// seed first, later the night-sky clock), freezing it on a black canvas.
+// The wasm shell therefore feeds wall-clock milliseconds in via
+// `feed_wall_ms`; native targets keep the OS clock. (Plain comment, not
+// rustdoc: the item below is a thread_local! macro, which rustdoc does not
+// document - and warns about.)
 #[cfg(target_arch = "wasm32")]
 std::thread_local! {
     static WALL_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -26,6 +28,14 @@ std::thread_local! {
 #[cfg(target_arch = "wasm32")]
 pub fn feed_wall_ms(ms: f64) {
     WALL_MS.with(|c| c.set(ms as u64));
+}
+
+/// The wall-clock milliseconds last fed by the shell (wasm targets only).
+/// Decorative clocks (sky drift) read this instead of std::time, which
+/// panics on wasm32-unknown-unknown.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wall_ms() -> u64 {
+    WALL_MS.with(|c| c.get())
 }
 
 /// Non-cryptographic entropy for seeding a fresh game, on every target.
@@ -70,3 +80,57 @@ pub mod protocol;
 pub mod render;
 pub mod scene;
 pub mod ui;
+
+#[cfg(test)]
+mod wasm_safety_tests {
+    /// wasm32-unknown-unknown has no std clock: `Instant::now()` and
+    /// `SystemTime::now()` panic with "time not implemented on this
+    /// platform". The browser client compiles these same sources, so a
+    /// stray call traps the render loop and leaves a black canvas - it has
+    /// already cost us twice (the game seed, then the v0.8.7 night-sky
+    /// clock). Scan the shared sources; every hit must be allow-listed:
+    /// the call sits in a native-only branch, or the module is gated with
+    /// `cfg(not(target_arch = "wasm32"))` and never compiled for wasm.
+    #[test]
+    fn shared_sources_have_no_unguarded_std_clock_calls() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // (file, snippet): legitimate occurrences - see comments above each
+        let allowed: &[(&str, &str)] = &[
+            ("lib.rs", "SystemTime::now()"),       // seed_now: native-only branch
+            ("render.rs", "Instant::now()"),       // sky_time: native-only branch
+            ("directory.rs", "SystemTime::now()"), // module not compiled for wasm
+        ];
+        // Fully-qualified std paths - the project's call style. (The short
+        // forms would also match the allow-list entries below, flagging
+        // this very test.)
+        let patterns = ["std::time::Instant::now()", "std::time::SystemTime::now()"];
+        let mut hits = Vec::new();
+        for entry in std::fs::read_dir(&src).expect("read src dir") {
+            let path = entry.expect("dir entry").path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            // main.rs is the native binary entry point, never compiled for wasm
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") || name == "main.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("read source");
+            for (i, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue; // comments/docs may mention the calls
+                }
+                for pat in patterns {
+                    if line.contains(pat)
+                        && !allowed.iter().any(|(f, s)| *f == name && line.contains(s))
+                    {
+                        hits.push(format!("  {}:{}: {}", name, i + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "std clock call would panic on wasm32-unknown-unknown - use the \
+             fed wall clock (feed_wall_ms/wall_ms) or cfg-guard it:\n{}",
+            hits.join("\n")
+        );
+    }
+}

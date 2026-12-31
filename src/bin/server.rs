@@ -387,14 +387,6 @@ struct Conn {
     /// Timestamp of the last shoutbox message: anti-flood cooldown so one
     /// connection cannot spray the server-wide channel at the rate limit.
     last_chat: Option<std::time::Instant>,
-    /// Id in the browse-chat audience; dropped once the connection is seated
-    /// so room players never receive server-wide browse chat.
-    bid: u64,
-    /// The single outbound queue for this connection. Room/lobby broadcasts
-    /// are delivered by pointing the seat's tx at this same sender, so the
-    /// pump only ever has to drain one channel - and errors can be sent
-    /// even before the client joins a room.
-    tx: mpsc::UnboundedSender<S2C>,
 }
 
 /// Outbound pump for one connection: drains the connection's single queue
@@ -473,7 +465,7 @@ async fn conn_session(stream: TcpStream, rooms: Rooms, browses: Browses, hub: Hu
     // not) until this connection leaves
     let my_id = CONN_ID.fetch_add(1, Ordering::Relaxed);
     browses.lock().await.push((my_id, tx.clone()));
-    let mut conn = Conn { room: None, seat: None, bid: my_id, tx: tx.clone(), last_chat: None };
+    let mut conn = Conn { room: None, seat: None, last_chat: None };
     let mut rate = 0u32;
     let mut window = tokio::time::Instant::now();
 
@@ -519,10 +511,6 @@ async fn conn_session(stream: TcpStream, rooms: Rooms, browses: Browses, hub: Hu
                 } else {
                     eprintln!("[{}] read error: {}", addr, e);
                 }
-                break;
-            }
-            _ => {
-                eprintln!("[{}] bad frame, closing", addr);
                 break;
             }
         };

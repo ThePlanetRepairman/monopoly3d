@@ -1,12 +1,11 @@
 // The engine, renderer and UI live in the shared library so the browser
 // client (webclient/) can reuse the exact same code compiled to wasm32.
-use monopoly3d_lib::{boardtex, game, netcommon, png, protocol, render, scene, ui};
+use monopoly3d_lib::{boardtex, game, png, protocol, render, scene, ui};
 
-use game::{BOARD, Auction, FreeParkingRule, Game, Kind, Language, Phase, Rules};
+use game::{Auction, FreeParkingRule, Game, Kind, Language, Phase, Rules};
 use minifb::{Key, KeyRepeat, MouseMode, Window, WindowOptions};
 use render::{Camera, Scene};
 use ui::IHit;
-use netcommon::{FirstCmd, NetClient, NetCmd, NetEvent, parse_server_addr};
 use protocol::GameInfo;
 
 use monopoly3d_lib::app::*;
@@ -71,31 +70,6 @@ fn clipboard_read() -> Option<String> {
     None
 }
 
-
-fn chat_type(app: &mut App, window: &Window) {
-    let chars: Vec<char> = std::mem::take(&mut *app.keyq.0.lock().unwrap());
-    for c in chars {
-        if (c.is_ascii_graphic() || c == ' ') && app.net.chat_input.chars().count() < 96 {
-            app.net.chat_input.push(c);
-        }
-    }
-    if window.get_keys_pressed(KeyRepeat::No).contains(&Key::Backspace) {
-        app.net.chat_input.pop();
-    }
-    if window.is_key_pressed(Key::Enter, KeyRepeat::No) {
-        let msg = app.net.chat_input.trim().to_string();
-        if !msg.is_empty() {
-            if app.net.room.is_empty() && app.net.name.trim().is_empty() {
-                // no name, no chat: browsing players need a name set
-                app.net.chat_input.clear();
-            } else {
-                let name = if app.net.room.is_empty() { app.net.name.trim().to_string() } else { String::new() };
-                net_send(app, NetCmd::Say { msg, name });
-                app.net.chat_input.clear();
-            }
-        }
-    }
-}
 
 fn to_rgb(fb: &[u32]) -> Vec<u8> {
     let mut rgbv = vec![0u8; fb.len() * 3];
@@ -425,7 +399,7 @@ fn screenshot_toss(path: &str) {
     let lang = std::env::var("MONO_LANG").ok()
         .and_then(|s| match s.as_str() { "nl" => Some(Language::Dutch), "uk" => Some(Language::British), "de" => Some(Language::German), _ => Some(Language::English) })
         .unwrap_or_default();
-    let mut g = Game::new_lang([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 4, 4242, lang);
+    let g = Game::new_lang([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 4, 4242, lang);
     // the toss winner line is exactly what note_toss picks up and shows
     let note = g.log.iter().rev()
         .find(|l| l.ends_with("TAKES THE FIRST TURN!"))
@@ -523,7 +497,6 @@ fn main() {
     let mut zbuf = vec![f32::MAX; W * H];
     let mut scene = Scene::new();
     let mut last = std::time::Instant::now();
-    let lang_order = [Language::English, Language::Dutch, Language::British, Language::German];
 
     while window.is_open() && !app.quit {
         // ---- platform input -> shared Input ----
@@ -606,6 +579,55 @@ mod rules_hit_tests {
         let mut c_off = c_on.clone();
         c_off.roll_pill = false;
         assert_ne!(ig::hit(x + rw / 2, y + rh / 2, &c_off), IHit::Roll);
+    }
+
+    /// Regression: the deeds panel is drawn right below the viewed player's
+    /// card and pushes every card underneath it further down. The click
+    /// targets used to stay at the naive stacked positions, so clicking the
+    /// drawn other-player cards hit nothing ("can't click other players in
+    /// the right panel"). The targets must follow the panel shift.
+    #[test]
+    fn player_cards_below_deed_panel_are_clickable() {
+        use crate::ui::{ig, IHit};
+        use crate::game::{Game, Kind, TileKind};
+        let (w, h) = (1024usize, 768usize);
+        let mut g = Game::new([Kind::Human, Kind::Human, Kind::Ai, Kind::Ai], 2, 42);
+        // give player 0 (the grid owner) a few properties so the panel has height
+        let mut assigned = 0;
+        for (s, tile) in crate::game::BOARD.iter().enumerate() {
+            if assigned == 3 { break; }
+            if tile.kind == TileKind::Property {
+                g.owner[s] = Some(0);
+                assigned += 1;
+            }
+        }
+        assert_eq!(assigned, 3);
+        let rects = crate::ui::player_card_rects(&g, 0, w, h);
+        let layout = crate::ui::deed_panel_layout(&g, 0, w, h);
+        // cards below the panel must start below the panel, not on top of it
+        for i in 1..rects.len() {
+            assert!(rects[i].1 >= layout.end_y,
+                "player {} card target y={} overlaps the deed panel (ends at {})",
+                i, rects[i].1, layout.end_y);
+        }
+        // and a click in the centre of each drawn card answers with that player
+        let c = crate::ui::HitCtx {
+            w, h, buy: false, buy_rect: (0, 0, 0, 0), end: false,
+            mort: false, mort_rows: 0, bld: false, bld_rows: 0,
+            opt_open: false, game_over: false, trade: false,
+            trade_await: false, trade_rows: 0, net_popup: false,
+            net_panel: false, np_host: false, np_started: false,
+            np_active: false, np_humans: 0, rules_menu: false, auc: false,
+            roll_pill: false, roll_text: String::new(),
+            deed_rects: layout.cards.iter().map(|r| (r.x, r.y, r.w, r.h, r.space)).collect(),
+            player_cards: rects,
+            inspect_rect: None,
+        };
+        for i in 0..2 {
+            let (x, y, rw, rh) = c.player_cards[i];
+            assert_eq!(ig::hit(x + rw / 2, y + rh / 2, &c), IHit::PlayerCard(i),
+                "player {} card is drawn but its click target does not answer", i);
+        }
     }
 }
 

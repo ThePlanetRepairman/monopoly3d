@@ -62,12 +62,6 @@ impl Texture {
         Texture { w, h, data, mips }
     }
 
-    fn sample_mip(&self, m: usize, u: f32, v: f32) -> u32 {
-        let (mw, mh, d) = &self.mips[m];
-        let x = (u * *mw as f32) as usize;
-        let y = (v * *mh as f32) as usize;
-        d[y.min(mh - 1) * mw + x.min(mw - 1)]
-    }
 
     /// Bilinear sample WITHIN one mip level. The old nearest-in-mip sampling
     /// aliased badly: thin printed lines shimmered and broke up as the board
@@ -411,18 +405,33 @@ const NEAR: f32 = 0.2;
 /// labels and sheen stay aligned. The sky (stars/clouds) is unaffected.
 pub const VIEW_SHIFT_X: f32 = 170.0;
 
-/// Seconds since first use (wasm-safe: Instant exists in both targets).
+/// Seconds since first use - the sky clock (cloud drift, star twinkle).
+///
+/// Native targets read a std `Instant`. wasm32-unknown-unknown has NO std
+/// clock: `Instant::now()` panics with "time not implemented on this
+/// platform". That trap killed the browser client's tick loop on the very
+/// first frame the night sky landed in it (v0.8.7) - status said "ready"
+/// but nothing was ever drawn: a black canvas. On wasm we use the wall-clock
+/// milliseconds the shell feeds in via `feed_wall_ms` (counting from page
+/// load); the MONO_T dev-shot hook is native-only.
 fn sky_time() -> f32 {
-    // dev-shot hook: MONO_T shifts the sky clock so cloud drift can be
-    // compared between two runs without waiting real minutes
-    static OFFSET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    let off = *OFFSET.get_or_init(|| {
-        std::env::var("MONO_T").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)
-    });
-    thread_local! {
-        static T0: std::time::Instant = std::time::Instant::now();
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::wall_ms() as f32 / 1000.0
     }
-    T0.with(|t0| t0.elapsed().as_secs_f32() + off)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // dev-shot hook: MONO_T shifts the sky clock so cloud drift can be
+        // compared between two runs without waiting real minutes
+        static OFFSET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let off = *OFFSET.get_or_init(|| {
+            std::env::var("MONO_T").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)
+        });
+        thread_local! {
+            static T0: std::time::Instant = std::time::Instant::now();
+        }
+        T0.with(|t0| t0.elapsed().as_secs_f32() + off)
+    }
 }
 
 /// Drifting moonlit clouds: four clusters of soft elliptical puffs sliding
@@ -663,7 +672,7 @@ pub fn render(fb: &mut [u32], zbuf: &mut [f32], cam: &Camera, scene: &Scene, tex
         for py in y0..=y1 {
             let fy = py as f32 + 0.5;
             let dy0 = fy - q0y; let dy1 = fy - q1y; let dy2 = fy - q2y;
-            let dx = (x0 as f32 + 0.5);
+            let dx = x0 as f32 + 0.5;
             let mut w0 = e0x * dy0 - e0y * (dx - q0x);
             let mut w1 = e1x * dy1 - e1y * (dx - q1x);
             let mut w2 = e2x * dy2 - e2y * (dx - q2x);
@@ -756,7 +765,7 @@ pub fn render(fb: &mut [u32], zbuf: &mut [f32], cam: &Camera, scene: &Scene, tex
         for py in y0..=y1 {
             let fy = py as f32 + 0.5;
             let dy0 = fy - q0y; let dy1 = fy - q1y; let dy2 = fy - q2y;
-            let dx = (x0 as f32 + 0.5);
+            let dx = x0 as f32 + 0.5;
             let mut w0 = e0x * dy0 - e0y * (dx - q0x);
             let mut w1 = e1x * dy1 - e1y * (dx - q1x);
             let mut w2 = e2x * dy2 - e2y * (dx - q2x);

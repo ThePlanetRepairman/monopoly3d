@@ -359,7 +359,7 @@ pub fn fetch_via_api(api_base: &str, uuid: &str, edit_key: &str) -> RawFetch {
     // send the configured key (this server's own snippet key) - that is what
     // makes the fallback see the content. An empty key just means a public
     // snippet, which the keyless call also handles.
-    let mut url = format!("{}/snippet?uuid={}&editKey={}", api_base.trim_end_matches('/'), uuid, edit_key.trim());
+    let url = format!("{}/snippet?uuid={}&editKey={}", api_base.trim_end_matches('/'), uuid, edit_key.trim());
     let ua = user_agent();
     match ureq::get(&url).header("User-Agent", ua).call() {
         Ok(r) => match r.into_body().read_to_string() {

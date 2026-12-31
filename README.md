@@ -15,20 +15,21 @@ glow in the owner's or token's colour as play moves around the board.
 
 No Rust toolchain, no build step. Download, `chmod +x <file>`, run:
 
-* **[monopoly3d-x86_64-linux-v0.8.8](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.8/monopoly3d-x86_64-linux-v0.8.8)** (~9 MB) —
+* **[monopoly3d-x86_64-linux-v0.8.8](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.8/monopoly3d-x86_64-linux-v0.8.8)** (~11 MB) —
   the game client for x86-64 Linux (Intel or AMD). Solo vs the computer,
   hotseat, or join any server.
-* **[monopoly3d-server-x86_64-linux-v0.8.8](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.8/monopoly3d-server-x86_64-linux-v0.8.8)** (~13 MB) —
+* **[monopoly3d-server-x86_64-linux-v0.8.8](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.8/monopoly3d-server-x86_64-linux-v0.8.8)** (~15 MB) —
   the dedicated server for x86-64 Linux. Hosts online games **and serves
   the whole browser client**: players just open
   `http://your-machine:7777/` — zero install for them.
-* **[monopoly3d-server-aarch64-linux-v0.8.8](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.8/monopoly3d-server-aarch64-linux-v0.8.8)** (~12 MB) —
+* **[monopoly3d-server-aarch64-linux-v0.8.8](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.8/monopoly3d-server-aarch64-linux-v0.8.8)** (~14 MB) —
   the same server for ARM64 Linux (Raspberry Pi 4/5 with 64-bit OS, ARM
   cloud instances, ...).
 
 Self-contained by design: the client embeds all four language board prints
-(zlib-compressed at compile time, ~1.2 MB each) and the server embeds the
-entire browser client. Both are stripped — no libraries to install.
+(zlib-compressed at compile time, ~1.2 MB each) plus the title-deed card art
+for all four languages, and the server embeds the entire browser client.
+Both are stripped — no libraries to install.
 
 Older binaries are periodically cleaned up to keep the repo lean; the
 [releases page](https://github.com/ThePlanetRepairman/monopoly3d/releases)

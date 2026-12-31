@@ -69,7 +69,7 @@ fn downscale(src: &[u32], sw: u16, sh: u16, dw: u16, dh: u16) -> Vec<u32> {
                     // and re-sampled the TOP of the print - the bug where
                     // the colour band / title repeated 2-3 times down the
                     // small card.
-                    let c = src[((sy as usize) * (sw as usize) + sx as usize)];
+                    let c = src[(sy as usize) * (sw as usize) + sx as usize];
                     r += c >> 16 & 0xFF;
                     g += c >> 8 & 0xFF;
                     b += c & 0xFF;
@@ -280,7 +280,7 @@ pub fn blit_shadow(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64,
         // silhouette is fatter than the card, then blit it very transparent
         let bw = iw as i32 + 2 * k;
         let bh = ih as i32 + 2 * k;
-        let mut buf = vec![0xFF00_0000u32; (bw * bh) as usize];
+        let buf = vec![0xFF00_0000u32; (bw * bh) as usize];
         blit(fb, w, h, x - k as i64, y - k as i64 + 2, &buf, bw as u16, bh as u16,
              angle, 0.13);
     }

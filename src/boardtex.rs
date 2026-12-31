@@ -247,7 +247,7 @@ fn normal_tile(b: &mut Buf, i: usize, gx: i64, gz: i64, cell: i64) {
     let ca = angle.to_radians().cos();
     let sa = angle.to_radians().sin();
     // local offset (0, ly) rotated into world space
-    let mut place = |ly: i64| -> (i64, i64) {
+    let place = |ly: i64| -> (i64, i64) {
         (tcx + (-sa * ly as f32) as i64, tcy + (ca * ly as f32) as i64)
     };
 

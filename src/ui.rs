@@ -896,10 +896,10 @@ const CREAM_R: u8 = 243;
 const CREAM_G: u8 = 240;
 const CREAM_B: u8 = 230;
 
-/// Scratch framebuffer for compositing one rotated card together with its
-/// state marks (houses / hotel / mortgage) before the blit, so the marks
-/// stay glued to the card instead of floating over it. Sized once at the
-/// largest card the panel needs; reused for every card of every frame.
+// Scratch framebuffer for compositing one rotated card together with its
+// state marks (houses / hotel / mortgage) before the blit, so the marks
+// stay glued to the card instead of floating over it. Sized once at the
+// largest card the panel needs; reused for every card of every frame.
 thread_local! {
     static SCRATCH: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -1045,15 +1045,43 @@ pub fn panel_geom(w: usize, h: usize) -> (i64, i64, i64, i64) {
     ((w as i64) - 340, 10, 330, h as i64 - 20)
 }
 
-/// Rect of player card `i` in the right panel (compact 42px card,
-/// clickable to reveal that player's deeds).
+/// Rect of player card `i` in the right panel at its NAIVE stacked
+/// position (compact 42px card, 48px apart). Only correct for players at
+/// or above the top of the panel - use `player_card_rects` for hit tests,
+/// which accounts for the deed panel shifting cards down.
 pub fn player_card_rect(w: usize, h: usize, i: usize) -> (i64, i64, i64, i64) {
     let (px, py, pw, _) = panel_geom(w, h);
     (px + 12, py + 56 + i as i64 * 48, pw - 24, 42)
 }
 
+/// Clickable player card rects for the right panel, matching where the
+/// cards are ACTUALLY drawn: the deeds panel is inserted right below the
+/// viewed player's card, so every card under it is shifted down by the
+/// panel's height. Without this, click targets for the other players sit
+/// on top of the deed grid instead of on their cards (the reported
+/// "can't click other players" bug).
+pub fn player_card_rects(g: &Game, grid_owner: usize, w: usize, h: usize) -> Vec<(i64, i64, i64, i64)> {
+    let (px, py, pw, _) = panel_geom(w, h);
+    // at game over the deeds panel is not drawn, so no card is shifted
+    let layout = if g.phase == Phase::GameOver {
+        None
+    } else {
+        Some(deed_panel_layout(g, grid_owner, w, h))
+    };
+    (0..g.players.len()).map(|i| {
+        let y = match (&layout, grid_owner) {
+            (Some(lay), go) if i > go => {
+                // below the panel: the draw loop continues at the panel's end y
+                lay.end_y + (i as i64 - go as i64 - 1) * 48
+            }
+            _ => py + 56 + i as i64 * 48, // naive stack (above/at the panel)
+        };
+        (px + 12, y, pw - 24, 42)
+    }).collect()
+}
+
 /// Rect of the big left-side deed inspect popup.
-pub fn deed_inspect_rect(w: usize, h: usize) -> (i64, i64, i64, i64) {
+pub fn deed_inspect_rect(_w: usize, h: usize) -> (i64, i64, i64, i64) {
     (20, ((h as i64) - 480) / 2, 320, 480)
 }
 
@@ -1557,7 +1585,7 @@ pub fn draw_rules_menu(fb: &mut [u32], w: usize, h: usize, rules: &Rules, ihit: 
         let (rx, ry, rrw, rrh) = ig::rules_row(i, w, h);
         let hov = ihit == IHit::RulesRow(i);
         let act = if i == 4 { rules.free_parking != FreeParkingRule::Official } else { on[i] };
-        let (mut top, mut bot) = if act {
+        let (mut top, bot) = if act {
             (rgb(48, 110, 62), rgb(24, 66, 38))
         } else {
             (rgb(46, 58, 88), rgb(22, 28, 46))
@@ -1686,9 +1714,8 @@ pub fn draw_buy_popup(fb: &mut [u32], w: usize, h: usize, g: &Game, space: usize
     text_shadow(fb, w, h, x + 70, y + 64, &price_txt, 2, GOLD);
 
     // info lines
-    let mut info = String::new();
-    if let Some(gr) = tile.group { info = format!("{} GROUP", gr.name()); }
-    else { info = match tile.kind { TileKind::Railroad => "RAILROAD", TileKind::Utility => "UTILITY", _ => "" }.to_string(); }
+    let info = if let Some(gr) = tile.group { format!("{} GROUP", gr.name()) }
+    else { match tile.kind { TileKind::Railroad => "RAILROAD", TileKind::Utility => "UTILITY", _ => "" }.to_string() };
     text_shadow(fb, w, h, x + 16, y + 86, &info, 1, rgb(170, 182, 205));
     if tile.kind == TileKind::Property || tile.kind == TileKind::Railroad || tile.kind == TileKind::Utility {
         let rent = g.rent_of(space, 1);
