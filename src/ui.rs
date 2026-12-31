@@ -229,6 +229,7 @@ pub enum IHit {
     MortRow(usize),    // mortgage menu row
     MortMort,          // mortgage button
     MortUnmort,        // unmortgage button
+    DebtBankrupt,      // debt banner: DECLARE BANKRUPTCY button
     GoNew,             // game over: new game
     GoMenu,            // game over: main menu
     TradeChip(bool, usize), // trade menu: toggle prop (col, row index)
@@ -282,6 +283,9 @@ pub struct HitCtx {
     pub np_humans: usize,  // panel: humans in lobby
     pub rules_menu: bool,  // house-rules menu open (modal, topmost)
     pub auc: bool,         // auction panel docked at the panel bottom
+    /// A debt banner is showing and this client may declare bankruptcy
+    /// (the debtor's own seat, local game or network).
+    pub debt_banner: bool,
     /// The top prompt pill is showing and is clickable to roll (it says
     /// "PRESS SPACE TO ROLL THE DICE" / "...ROLL FOR DOUBLES" in jail).
     pub roll_pill: bool,
@@ -358,6 +362,12 @@ pub mod ig {
     /// END TURN button: big, bottom centre, clear of every other element.
     pub fn end_btn(w: usize, h: usize) -> (i64, i64, i64, i64) {
         ((w as i64 / 2 - 115), (h as i64 - 84), 230, 52)
+    }
+
+    /// DECLARE BANKRUPTCY button on the debt banner: centred, just above
+    /// the END TURN slot, clear of the prompt pill and the board.
+    pub fn debt_bk_btn(w: usize, h: usize) -> (i64, i64, i64, i64) {
+        ((w as i64 / 2 - 130), (h as i64 - 150), 260, 44)
     }
 
     /// The top prompt pill's rect. Mirrors the draw code in `draw_game_ui`
@@ -497,6 +507,12 @@ pub mod ig {
             if inr(mx, my, x, y, rw, rh) { return IHit::GoMenu; }
             return IHit::None;
         }
+        // the debt banner's DECLARE BANKRUPTCY button sits above the prompt
+        // pill; it only exists for the debtor's own seat
+        if ctx.debt_banner {
+            let (x, y, rw, rh) = debt_bk_btn(ctx.w, ctx.h);
+            if inr(mx, my, x, y, rw, rh) { return IHit::DebtBankrupt; }
+        }
         // the prompt pill doubles as a ROLL button while it asks for a roll -
         // checked first so a click on the pill never falls through to the board
         if ctx.roll_pill {
@@ -512,7 +528,11 @@ pub mod ig {
             if inr(mx, my, x, y, rw, rh) { return IHit::Buy; }
             let (x, y, rw, rh) = buy_btn(1, ctx.buy_rect);
             if inr(mx, my, x, y, rw, rh) { return IHit::Pass; }
-            return IHit::None;
+            // the buy popup may host a modal menu on top of it (raise cash:
+            // mortgage/build/trade while the FOR SALE card is open) - then
+            // clicks fall through to that menu instead of being swallowed;
+            // with no menu open the popup stays modal and blocks the board
+            if !ctx.bld && !ctx.mort && !ctx.trade { return IHit::None; }
         }
         if ctx.auc {
             // auction panel docks in the same slot as the FOR SALE card;
@@ -987,7 +1007,7 @@ fn deed_state_marks(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64,
     }
     let hs = g.houses[space];
     let bh = ((ht * 84) / 480).max(5); // colour band height on the small card
-    if hs == 4 {
+    if hs == 5 {
         // hotel: red bar centred just below the band
         let bw = (wd - 10).max(6);
         let bx = x + (wd - bw) / 2;
@@ -1336,7 +1356,7 @@ fn deed_chip(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64, wd: i64, ht: i6
 
 pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
                     my_turn: bool, ihit: IHit, t: f32, shout_bottom: bool, buy_gate: bool,
-                    auc_my: bool, deed_owner: Option<usize>) {
+                    auc_my: bool, deed_owner: Option<usize>, debt_me: bool) {
     let cur = &g.players[g.current];
     // whose deeds the panel shows below their card (None = the current player;
     // clicking a player card in the panel sets it to that player)
@@ -1474,7 +1494,7 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
         Some(o) => {
             let rent = g.rent_of(space, 1);
             let houses = g.houses[space];
-            let hs = if houses == 4 { "HOTEL".to_string() } else if houses > 0 { format!("{} HOUSES", houses) } else { String::new() };
+            let hs = if houses == 5 { "HOTEL".to_string() } else if houses > 0 { format!("{} HOUSES", houses) } else { String::new() };
             let mort_tag = if g.mortgaged[space] { "  [MORTGAGED]" } else { "" };
             let rent_txt = if g.mortgaged[space] { "NO RENT" } else { &format!("RENT: {}{}", g.language.cur(), rent) };
             text_shadow(fb, w, h, ix, y, &format!("OWNER: {}  {} {}{}", g.players[o].name, rent_txt, hs, mort_tag), 1, rgb(230, 200, 130));
@@ -1537,6 +1557,52 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
         let label = "END TURN  [E]";
         let tw = label.len() as i64 * 12;
         text_shadow(fb, w, h, x + (bw - tw) / 2, y + (bh - 16) / 2, label, 2, rgb(255, 246, 205));
+    }
+
+    // ---- DEBT banner: the player owes money and must raise it before
+    // play continues (mortgage [M], trade [T], sell buildings) or declare
+    // bankruptcy themselves. Shown to EVERYONE (it is public information),
+    // but only the debtor's own seat gets the DECLARE BANKRUPTCY button.
+    if g.phase == Phase::Debt {
+        if let Some(d) = &g.debt {
+            // `debt_me`: this client IS the debtor (net: own seat; local:
+            // a human debtor at the keyboard) - only then does the banner
+            // offer the DECLARE BANKRUPTCY button and the M/T hints
+            let is_me = debt_me;
+            let cx = (w as i64 - 340) / 2;
+            let bw2 = 420;
+            let bx = cx - bw2 / 2;
+            let by = (h as i64) - 210;
+            let pulse = 0.5 + 0.5 * (t * 2.6).sin();
+            let top = mix(rgb(150, 34, 30), rgb(196, 52, 44), pulse * 0.5);
+            gloss_rect(fb, w, h, bx, by, bw2, 52, 12, top, rgb(84, 16, 14), rgb(255, 150, 130));
+            let owed = format!("{} OWES {}{}  ({})", g.players[d.p].name, g.language.cur(), d.amount, d.why);
+            let tw = owed.len() as i64 * 6;
+            text_shadow(fb, w, h, bx + (bw2 - tw) / 2, by + 8, &owed, 1, rgb(255, 235, 225));
+            let hint = if is_me { "RAISE THE MONEY: [M] MORTGAGE  [T] TRADE  -  OR DECLARE BANKRUPTCY" }
+                       else { "RAISING THE MONEY - MORTGAGE / TRADE / SELL BUILDINGS" };
+            let tw2 = hint.len() as i64 * 6;
+            text_shadow(fb, w, h, bx + (bw2 - tw2) / 2, by + 26, hint, 1, rgb(255, 200, 185));
+            // short on cash? say how much could still be raised
+            let raisable = g.raisable(d.p);
+            if raisable < d.amount as i64 {
+                let short = format!("CASH + MORTGAGE VALUE: {}{} - STILL SHORT", g.language.cur(), raisable.max(0));
+                let tw3 = short.len() as i64 * 6;
+                text_shadow(fb, w, h, bx + (bw2 - tw3) / 2, by + 40, &short, 1, rgb(255, 170, 140));
+            }
+            if is_me {
+                let (x, y, bw3, bh3) = ig::debt_bk_btn(w, h);
+                let hov = ihit == IHit::DebtBankrupt;
+                let (top2, bot2, brd2) = if hov {
+                    (rgb(235, 110, 100), rgb(120, 30, 30), rgb(255, 190, 175))
+                } else {
+                    (rgb(190, 75, 70), rgb(120, 30, 30), rgb(255, 190, 175))
+                };
+                gloss_rect(fb, w, h, x, y, bw3, bh3, 10, top2, bot2, brd2);
+                let label = "DECLARE BANKRUPTCY  [K]";
+                text_center_shadow(fb, w, h, x + bw3 / 2, y + (bh3 - 14) / 2, label, 2, rgb(255, 255, 255));
+            }
+        }
     }
 }
 
@@ -1730,7 +1796,10 @@ pub fn draw_buy_popup(fb: &mut [u32], w: usize, h: usize, g: &Game, space: usize
     let cash = g.players[g.current].cash;
     let afford = cash >= tile.price;
     if !afford {
-        text_shadow(fb, w, h, x + 16, y + 110, &format!("NOT ENOUGH CASH ({}{})", g.language.cur(), cash), 1, rgb(250, 130, 100));
+        // official rules: the buy decision stays open - the money can be
+        // raised by mortgaging [M] or trading [T] while the popup is up,
+        // and BUY lights up the moment the cash is there
+        text_shadow(fb, w, h, x + 16, y + 110, &format!("NOT ENOUGH CASH ({}{}) - [M] MORTGAGE / [T] TRADE", g.language.cur(), cash), 1, rgb(250, 160, 110));
     }
 
     // BUY / PASS buttons
@@ -1814,8 +1883,8 @@ pub fn draw_options_menu(fb: &mut [u32], w: usize, h: usize, st: &OptState, ihit
 /// Build / sell menu (key B): one row per owned property in a complete
 /// colour group, with a build and a sell button each. Enabled states come
 /// straight from the engine, so the picture never lies about what is legal.
-pub fn draw_build_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, ihit: IHit, scroll: usize) {
-    let p = g.current;
+pub fn draw_build_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, actor: usize, ihit: IHit, scroll: usize) {
+    let p = actor;
     let spaces = g.build_menu_spaces(p);
     // clamp in case the list shrank (property sold/mortgaged) since the
     // scroll offset was chosen
@@ -1838,7 +1907,7 @@ pub fn draw_build_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, ihit: IHit,
         text_shadow(fb, w, h, row.0 + 28, row.1 + 8, t.name, 1, rgb(228, 234, 248));
         let state = match g.houses[s] {
             0 => "-".to_string(),
-            4 => "HOTEL".to_string(),
+            5 => "HOTEL".to_string(),
             n => format!("{} HOUSE{}", n, if n > 1 { "S" } else { "" }),
         };
         let sw = state.len() as i64 * 6;
@@ -1904,8 +1973,8 @@ pub fn draw_build_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, ihit: IHit,
     text_center_shadow(fb, w, h, cx + cw / 2, cy + (ch - 14) / 2, "CLOSE", 1, rgb(255, 255, 255));
 }
 
-pub fn draw_mortgage_panel(fb: &mut [u32], w: usize, h: usize, g: &Game, sel_idx: usize, ihit: IHit) {
-    let p = g.current;
+pub fn draw_mortgage_panel(fb: &mut [u32], w: usize, h: usize, g: &Game, actor: usize, sel_idx: usize, ihit: IHit) {
+    let p = actor;
     let props = g.player_props(p);
     let (x, y, rw, rh) = ig::mort_card(w, h, props.len());
     menu_card(fb, w, h, x, y, rw, rh, "MORTGAGES", 2);
@@ -3071,4 +3140,46 @@ fn draw_srv_confirm(fb: &mut [u32], w: usize, h: usize, v: &SrvView, hov: SrvHit
     }
     btn(fb, w, h, r.confirm_ok, "OK - ADVERTISE IT", false, true, hov == SrvHit::ConfirmYes, t);
     btn(fb, w, h, r.confirm_cancel, "CANCEL", false, false, hov == SrvHit::ConfirmNo, t);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(buy: bool, mort: bool) -> HitCtx {
+        HitCtx {
+            w: 960, h: 540,
+            buy, buy_rect: ig::buy_slot(960, 540),
+            end: false,
+            mort, mort_rows: 8,
+            bld: false, bld_rows: 0,
+            opt_open: false, game_over: false,
+            trade: false, trade_await: false, trade_rows: 0,
+            net_popup: false, net_panel: false,
+            np_host: false, np_started: false, np_active: false, np_humans: 0,
+            rules_menu: false, auc: false,
+            debt_banner: false, roll_pill: false, roll_text: String::new(),
+            deed_rects: vec![], player_cards: vec![], inspect_rect: None,
+        }
+    }
+
+    /// regression: the buy popup hosts the mortgage menu (raise cash while
+    /// the FOR SALE card is open) - the popup must not swallow the menu's
+    /// clicks, and must stay modal when no menu is open
+    #[test]
+    fn buy_popup_hosts_mortgage_menu_clicks() {
+        // no menu on top: clicks off BUY/PASS are swallowed (modal)
+        assert_eq!(ig::hit(10, 10, &ctx(true, false)), IHit::None);
+        // mortgage menu open on top of the buy popup: rows answer clicks
+        let c = ctx(true, true);
+        let (x, y, rw, rh) = ig::mort_row(2, 960, 540, 8);
+        assert_eq!(ig::hit(x + rw / 2, y + rh / 2, &c), IHit::MortRow(2));
+        // ... and so do the MORTGAGE / UNMORTGAGE buttons
+        let (x, y, rw, rh) = ig::mort_btn(0, 960, 540, 8);
+        assert_eq!(ig::hit(x + rw / 2, y + rh / 2, &c), IHit::MortMort);
+        let (x, y, rw, rh) = ig::mort_btn(1, 960, 540, 8);
+        assert_eq!(ig::hit(x + rw / 2, y + rh / 2, &c), IHit::MortUnmort);
+        // clicks off the menu are still swallowed, never passed to the board
+        assert_eq!(ig::hit(10, 530, &c), IHit::None);
+    }
 }

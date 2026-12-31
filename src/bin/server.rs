@@ -1018,7 +1018,10 @@ async fn handle_message(
             // dead player pending, accepting just that one action guarantees
             // the game can never deadlock on a corpse.
             let pl = &game.players[seat];
-            let may_act = game.current == seat
+            // a debtor may act while their debt is open even when it is not
+            // their turn (raising the money is the whole point)
+            let debtor_ok = a == "bankrupt" || a == "mortgage" || a == "unmortgage" || a == "sell" || a == "build";
+            let may_act = (game.current == seat || (debtor_ok && game.phase == Phase::Debt && game.debt.as_ref().map(|d| d.p == seat).unwrap_or(false)))
                 && pl.kind == Kind::Human
                 && (pl.alive || (a == "end" && game.phase == Phase::Roll && game.awaiting_end));
             if !may_act {
@@ -1054,6 +1057,12 @@ async fn handle_message(
                 "buy" => {
                     if game.phase != Phase::Buy || game.buy_space.is_none() {
                         send(S2C::Err { m: "nothing to buy".into() });
+                        return;
+                    }
+                    // short on cash: the buy decision stays open so the
+                    // player can raise the money (mortgage / trade) first
+                    if !game.can_buy_now() {
+                        send(S2C::Err { m: "not enough cash - mortgage or trade to raise it".into() });
                         return;
                     }
                     game.do_buy(seat);
@@ -1118,6 +1127,19 @@ async fn handle_message(
                     }
                     game.unmortgage_property(seat, s);
                 }
+                // selling buildings is allowed while a debt is open: raising
+                // the money is exactly what sells are for then
+                "bankrupt" => {
+                    if game.phase != Phase::Debt
+                        || game.debt.as_ref().map(|d| d.p != seat).unwrap_or(true)
+                    {
+                        send(S2C::Err { m: "no debt to declare bankruptcy on".into() }); return;
+                    }
+                    game.declare_bankruptcy();
+                    // the debtor is out: hand the game on (the engine
+                    // decides whether the turn passes or wraps up)
+                    game.resume_after_bankrupt(seat);
+                }
                 // building is allowed while awaiting END TURN (that is the
                 // whole point of the explicit end-turn pause)
                 _ => {
@@ -1147,7 +1169,10 @@ async fn handle_message(
                 Some(g) => g,
                 None => { send(S2C::Err { m: "game not started".into() }); return; }
             };
-            if game.current != seat {
+            // trading is allowed on your turn OR while you owe a debt
+            // (raising the money is exactly what trades are for then)
+            let debt_open = game.phase == Phase::Debt;
+            if game.current != seat && !(debt_open && game.debt.as_ref().map(|d| d.p == seat).unwrap_or(false)) {
                 send(S2C::Err { m: "not your turn".into() }); return;
             }
             if game.phase == Phase::GameOver {
@@ -1527,6 +1552,17 @@ async fn ai_driver(rooms: Rooms) {
                 // not necessarily g.current: an AI bidder must be driven too
                 let auc_ai = g.phase == Phase::Auction
                     && g.auction.as_ref().map(|a| g.players[a.turn].is_ai()).unwrap_or(false);
+                // a debt must be resolved by the debtor. AI seats are driven
+                // by the policy. A HUMAN debtor always answers through their
+                // own UI (the server lets them mortgage / trade / sell /
+                // declare bankruptcy even when it is not their turn) - but a
+                // seat with no live client would stall the game forever, so
+                // THAT case falls back to the AI policy.
+                let debt_ai = g.phase == Phase::Debt
+                    && g.debt.as_ref().map(|d| {
+                        g.players.get(d.p).map(|p| p.is_ai()).unwrap_or(false)
+                            || room.seats.get(d.p).map(|s| s.tx.is_none()).unwrap_or(false)
+                    }).unwrap_or(false);
                 if cur_gone {
                     let due = room.ai_next.unwrap_or(now);
                     if now >= due {
@@ -1536,7 +1572,7 @@ async fn ai_driver(rooms: Rooms) {
                         g.seq += 1;
                         to_broadcast.push((code.clone(), S2C::State { game: g.clone() }));
                     }
-                } else if g.cur().is_ai() || auc_ai {
+                } else if g.cur().is_ai() || auc_ai || debt_ai {
                     let due = room.ai_next.unwrap_or(now);
                     if now >= due {
                         g.ai_next_action();

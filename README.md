@@ -15,14 +15,14 @@ glow in the owner's or token's colour as play moves around the board.
 
 No Rust toolchain, no build step. Download, `chmod +x <file>`, run:
 
-* **[monopoly3d-x86_64-linux-v0.8.8](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.8/monopoly3d-x86_64-linux-v0.8.8)** (~11 MB) —
+* **[monopoly3d-x86_64-linux-v0.8.9](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.9/monopoly3d-x86_64-linux-v0.8.9)** (~11 MB) —
   the game client for x86-64 Linux (Intel or AMD). Solo vs the computer,
   hotseat, or join any server.
-* **[monopoly3d-server-x86_64-linux-v0.8.8](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.8/monopoly3d-server-x86_64-linux-v0.8.8)** (~15 MB) —
+* **[monopoly3d-server-x86_64-linux-v0.8.9](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.9/monopoly3d-server-x86_64-linux-v0.8.9)** (~15 MB) —
   the dedicated server for x86-64 Linux. Hosts online games **and serves
   the whole browser client**: players just open
   `http://your-machine:7777/` — zero install for them.
-* **[monopoly3d-server-aarch64-linux-v0.8.8](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.8/monopoly3d-server-aarch64-linux-v0.8.8)** (~14 MB) —
+* **[monopoly3d-server-aarch64-linux-v0.8.9](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.9/monopoly3d-server-aarch64-linux-v0.8.9)** (~14 MB) —
   the same server for ARM64 Linux (Raspberry Pi 4/5 with 64-bit OS, ARM
   cloud instances, ...).
 
@@ -228,7 +228,16 @@ WireGuard, ngrok, ...) and expose only that.
 ## Game rule notes
 
 * Standard Monopoly: buy properties, pay rent, jail, Community Chest /
-  Chance cards, houses & hotels with the official even-build rule.
+  Chance cards, up to **four houses** per property (the fifth build turns
+  them into a hotel) with the official even-build rule.
+* **Debts give you a fighting chance**: when a bill (rent, a card, a tax)
+  exceeds your cash you are not eliminated on the spot. Buildings sell to
+  the bank first, then you may mortgage or trade to raise the money - even
+  mid-turn. Only when the debt outruns *everything* you own (cash,
+  mortgage value, buildings, trade partners) do you go bankrupt, and that
+  is always your own declaration. Landing on an unowned lot you cannot yet
+  afford keeps the buy popup open: mortgage or trade, and BUY lights up the
+  moment the cash is there.
 * **Sudden death**: in a 2-player game without trading, a board where all
   property is split between the two sides can circulate rent forever. To
   keep games finite, after 500 turns the wealthiest player at the table

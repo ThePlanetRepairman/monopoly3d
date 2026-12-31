@@ -570,7 +570,7 @@ pub fn build_scene_at(scene: &mut Scene, g: &Game, moving: Option<(usize, f32, f
             let cx = (sx0 + sx1) * 0.5;
             let cz = (sz0 + sz1) * 0.5;
             let len = if horiz { sx1 - sx0 } else { sz1 - sz0 };
-            if h == 4 {
+            if h == 5 {
                 // hotel: a little larger than a house, red with dark roof
                 let hw = 0.26; let hd = 0.18;
                 let (bx0, bz0, bx1, bz1) = if horiz {

@@ -44,7 +44,8 @@ fn main() {
     g.jail_holders[0] = Some(1); // violet keeps one card ...
     g.jail_holders[1] = Some(2); // ... teal the other
     g.houses[8] = 2;
-    g.houses[9] = 4; // hotel
+    g.houses[9] = 5; // hotel
+    g.houses[11] = 4; // four houses (new max before hotel)
     g.houses[16] = 1;
     g.mortgaged[1] = true;
     g.players[0].pos = 39;
@@ -62,7 +63,7 @@ fn main() {
     monopoly3d_lib::render::post_aa(&mut fb, w, h);
     // overlay the in-game UI so the deed panel can be checked offline too
     monopoly3d_lib::ui::draw_game_ui(&mut fb, w, h, &g, "YOUR TURN", true,
-        monopoly3d_lib::ui::IHit::None, 1.0, false, false, false, None);
+        monopoly3d_lib::ui::IHit::None, 1.0, false, false, false, None, false);
 
     let mut buf = Vec::with_capacity(w * h * 3 + 64);
     buf.extend_from_slice(format!("P6\n{} {}\n255\n", w, h).as_bytes());

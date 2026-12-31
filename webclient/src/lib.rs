@@ -122,6 +122,7 @@ fn key_of(k: &str) -> Option<Key> {
                 "E" => Key::E,
                 "H" => Key::H,
                 "J" => Key::J,
+                "K" => Key::K,
                 "M" => Key::M,
                 "N" => Key::N,
                 "P" => Key::P,

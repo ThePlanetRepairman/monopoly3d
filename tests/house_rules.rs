@@ -121,7 +121,7 @@ fn housing_supply_capped_by_default() {
     let mut h = Game::new([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 2, 4);
     for &s in &owned {
         h.owner[s] = Some(0);
-        h.houses[s] = 3;
+        h.houses[s] = 4;
     }
     h.players[0].cash = 1000000;
     let mut built = 0;
@@ -159,7 +159,7 @@ fn hotel_sell_returns_four_houses_from_bank() {
     let mut g = Game::new([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 2, 11);
     g.owner[1] = Some(0);
     g.owner[3] = Some(0);
-    g.houses[1] = 4; // hotel standing
+    g.houses[1] = 5; // hotel standing
     let cash = g.players[0].cash;
     assert!(g.sell_house(0, 1));
     assert_eq!(g.houses[1], 4, "a hotel comes down to four houses");
@@ -169,7 +169,7 @@ fn hotel_sell_returns_four_houses_from_bank() {
     let mut g2 = Game::new([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 2, 11);
     g2.owner[1] = Some(0);
     g2.owner[3] = Some(0);
-    g2.houses[1] = 4;
+    g2.houses[1] = 5;
     let mut placed = 0;
     for s in 0..40 {
         if placed >= 30 { break; }
@@ -199,7 +199,7 @@ fn even_build_rule_and_uneven_option() {
     let mut g2 = Game::new([Kind::Human, Kind::Ai, Kind::Ai, Kind::Ai], 2, 11);
     g2.owner[1] = Some(0);
     g2.owner[3] = Some(0);
-    g2.houses[1] = 4;
+    g2.houses[1] = 5;
     assert!(!g2.build_house(0, 3), "hotel + empty lot violates even-build");
     // the house rule turns it off
     g2.rules.allow_uneven_build = true;

@@ -26,15 +26,32 @@ fn main() {
     let fill = |fb: &mut Vec<u32>| { for p in fb.iter_mut() { *p = 0x101422; } };
     fill(&mut fb);
     if which == "all" || which == "panel" {
-        ui::draw_game_ui(&mut fb, w, h, &g, "YOUR TURN", true, ui::IHit::None, 0.0, false, false, false, None);
+        ui::draw_game_ui(&mut fb, w, h, &g, "YOUR TURN", true, ui::IHit::None, 0.0, false, false, false, None, false);
     }
     if which == "all" || which == "popup" {
         ui::draw_deed_popup(&mut fb, w, h, &g, 1);
     }
+    if which == "debt" {
+        // the debt banner: player 0 owes rent, is short on cash, and the
+        // DECLARE BANKRUPTCY button + M/T hints must show (debt_me = true)
+        use monopoly3d_lib::game::Phase;
+        g.players[0].cash = 40;
+        g.phase = Phase::Debt;
+        g.debt = Some(monopoly3d_lib::game::Debt { p: 0, amount: 220, to: Some(1), why: "RENT ON ST. CHARLES PLACE".into() });
+        ui::draw_game_ui(&mut fb, w, h, &g, "", true, ui::IHit::None, 0.35, false, false, false, None, true);
+    }
+    if which == "buyshort" {
+        // the buy popup while short on cash: BUY greyed out, raise-money hint
+        use monopoly3d_lib::game::Phase;
+        g.players[0].cash = 30;
+        g.phase = Phase::Buy;
+        g.buy_space = Some(39);
+        ui::draw_game_ui(&mut fb, w, h, &g, "", true, ui::IHit::None, 0.35, false, true, false, None, false);
+    }
     if which == "all" || which == "popuprail" {
         let mut fb2 = vec![0u32; w * h];
         for p in fb2.iter_mut() { *p = 0x101422; }
-        ui::draw_game_ui(&mut fb2, w, h, &g, "YOUR TURN", true, ui::IHit::None, 0.0, false, false, false, None);
+        ui::draw_game_ui(&mut fb2, w, h, &g, "YOUR TURN", true, ui::IHit::None, 0.0, false, false, false, None, false);
         ui::draw_deed_popup(&mut fb2, w, h, &g, 25);
         fb = fb2;
     }

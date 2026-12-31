@@ -20,8 +20,8 @@ fn map_key(k: minifb::Key) -> Option<AKey> {
         M::Tab => AKey::Tab, M::Space => AKey::Space, M::Equal => AKey::Equal, M::Minus => AKey::Minus,
         M::LeftCtrl | M::RightCtrl => AKey::Ctrl,
         M::A => AKey::A, M::B => AKey::B, M::C => AKey::C, M::E => AKey::E, M::H => AKey::H,
-        M::J => AKey::J, M::M => AKey::M, M::N => AKey::N, M::P => AKey::P, M::T => AKey::T,
-        M::U => AKey::U, M::V => AKey::V, M::X => AKey::X, M::Y => AKey::Y,
+        M::J => AKey::J, M::K => AKey::K, M::M => AKey::M, M::N => AKey::N, M::P => AKey::P,
+        M::T => AKey::T, M::U => AKey::U, M::V => AKey::V, M::X => AKey::X, M::Y => AKey::Y,
         M::Key1 => AKey::Key1, M::Key2 => AKey::Key2, M::Key3 => AKey::Key3, M::Key4 => AKey::Key4,
         _ => return None,
     })
@@ -195,7 +195,7 @@ fn net_shots(prefix: &str) {
         render::render(&mut fb, &mut zbuf, &cam2, &scene2, scene::board_textures(), W, H);
         ui::draw_board_labels(&mut fb, W, H, &g, &cam2, None);
         let prompt = prompt_for(&g, true);
-        ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false, None);
+        ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false, None, false);
         ui::draw_net_strip(&mut fb, W, H, "NETWORK: 'FRIDAY NIGHT' - WAITING FOR PLAYERS (2/3)", 0.35);
         png::write_png(&format!("{}_strip.png", prefix), W, H, &to_rgb(&fb));
     }
@@ -264,8 +264,8 @@ fn build_shot(path: &str) {
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
     let prompt = prompt_for(&g, true);
-    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false, None);
-    ui::draw_build_menu(&mut fb, W, H, &g, IHit::None, 0);
+    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false, None, false);
+    ui::draw_build_menu(&mut fb, W, H, &g, g.current, IHit::None, 0);
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {}", path);
 }
@@ -301,7 +301,7 @@ fn screenshot(path: &str) {
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
     let prompt = prompt_for(&g, true);
-    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false, None);
+    ui::draw_game_ui(&mut fb, W, H, &g, &prompt, true, IHit::None, 0.0, false, true, false, None, false);
 
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {}", path);
@@ -332,7 +332,7 @@ fn screenshot_buy(path: &str) {
     let mut zbuf = vec![f32::MAX; W * H];
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
-    ui::draw_game_ui(&mut fb, W, H, &g, "", true, IHit::None, 0.0, true, true, false, None);
+    ui::draw_game_ui(&mut fb, W, H, &g, "", true, IHit::None, 0.0, true, true, false, None, false);
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {}", path);
 }
@@ -387,7 +387,7 @@ fn screenshot_rules(path: &str) {
         let mut zbuf = vec![f32::MAX; W * H];
         render::render(&mut fb, &mut zbuf, &cam, &scene2, scene::board_textures(), W, H);
         ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
-        ui::draw_game_ui(&mut fb, W, H, &g, "", true, IHit::AucBid(10), 0.35, false, false, true, None);
+        ui::draw_game_ui(&mut fb, W, H, &g, "", true, IHit::AucBid(10), 0.35, false, false, true, None, false);
         png::write_png(&format!("{}_auction.png", prefix), W, H, &to_rgb(&fb));
     }
     println!("wrote {}_menu.png / {}_lobby.png / {}_auction.png", prefix, prefix, prefix);
@@ -412,7 +412,7 @@ fn screenshot_toss(path: &str) {
     let mut zbuf = vec![f32::MAX; W * H];
     render::render(&mut fb, &mut zbuf, &cam, &scene, scene::board_textures(), W, H);
     ui::draw_board_labels(&mut fb, W, H, &g, &cam, None);
-    ui::draw_game_ui(&mut fb, W, H, &g, &note, true, IHit::None, 0.0, true, true, false, None);
+    ui::draw_game_ui(&mut fb, W, H, &g, &note, true, IHit::None, 0.0, true, true, false, None, false);
     png::write_png(path, W, H, &to_rgb(&fb));
     println!("wrote {} (pill: '{}')", path, note);
 }
@@ -534,7 +534,7 @@ mod rules_hit_tests {
             w, h, buy: false, buy_rect: (0, 0, 0, 0), end: false,
             mort: false, mort_rows: 0, bld: false, bld_rows: 0,
             opt_open: false, game_over: false, trade: false,
-            trade_await: false, trade_rows: 0, net_popup: false,
+            trade_await: false, trade_rows: 0, debt_banner: false, net_popup: false,
             net_panel: false, np_host: false, np_started: false,
             np_active: false, np_humans: 0, rules_menu: true, auc: false,
             roll_pill: false, roll_text: String::new(),
@@ -563,7 +563,7 @@ mod rules_hit_tests {
             w, h, buy: false, buy_rect: (0, 0, 0, 0), end: false,
             mort: false, mort_rows: 0, bld: false, bld_rows: 0,
             opt_open: false, game_over: false, trade: false,
-            trade_await: false, trade_rows: 0, net_popup: false,
+            trade_await: false, trade_rows: 0, debt_banner: false, net_popup: false,
             net_panel: false, np_host: false, np_started: false,
             np_active: false, np_humans: 0, rules_menu: false, auc: false,
             roll_pill: true, roll_text: text.to_string(),
@@ -615,7 +615,7 @@ mod rules_hit_tests {
             w, h, buy: false, buy_rect: (0, 0, 0, 0), end: false,
             mort: false, mort_rows: 0, bld: false, bld_rows: 0,
             opt_open: false, game_over: false, trade: false,
-            trade_await: false, trade_rows: 0, net_popup: false,
+            trade_await: false, trade_rows: 0, debt_banner: false, net_popup: false,
             net_panel: false, np_host: false, np_started: false,
             np_active: false, np_humans: 0, rules_menu: false, auc: false,
             roll_pill: false, roll_text: String::new(),

@@ -12,6 +12,21 @@ fn sim_two_buy_happy_players() {
                 if g.cur().cash >= BOARD[g.buy_space.unwrap()].price { g.do_buy(g.current); }
                 else { g.pass_buy(); }
             }
+            Phase::Debt => {
+                // raise the money by mortgaging the cheapest property, or
+                // declare bankruptcy when nothing is left to raise
+                let d = g.debt.clone().unwrap();
+                if g.raisable(d.p) as u32 >= d.amount {
+                    let s = (0..40usize).filter(|&i| g.can_mortgage(d.p, i))
+                        .min_by_key(|&i| BOARD[i].price);
+                    match s {
+                        Some(s) => { g.mortgage_property(d.p, s); }
+                        None => { g.declare_bankruptcy(); }
+                    }
+                } else {
+                    g.declare_bankruptcy();
+                }
+            }
             _ => break,
         }
     }

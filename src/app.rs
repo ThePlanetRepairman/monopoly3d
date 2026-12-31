@@ -58,6 +58,42 @@ pub fn auc_my_turn(app: &App) -> bool {
     if app.net.net_active { a.turn == app.net.seat } else { g.players[a.turn].kind == Kind::Human }
 }
 
+/// The seat the trade / mortgage / build menus act for: during Phase::Debt
+/// that is the debtor (they are the one raising the money), otherwise the
+/// current player. A debt can open against a player who is NOT the current
+/// one (a "collect from each player" card), and the official rules let that
+/// player mortgage, sell and trade to resolve it - the menus follow them.
+/// In a network game the debtor only when it is this client's seat; in a
+/// local game a human debtor (hotseat: the keyboard resolves them). AI
+/// debtors are driven by the AI policy, never by the menus.
+pub fn menu_actor(app: &App) -> usize {
+    let Some(g) = app.game.as_ref() else { return 0 };
+    if g.phase == Phase::Debt {
+        if let Some(d) = &g.debt {
+            let actionable = if app.net.net_active {
+                d.p == app.net.seat
+            } else {
+                g.players[d.p].kind == Kind::Human
+            };
+            if actionable { return d.p; }
+        }
+    }
+    g.current
+}
+
+/// Declare bankruptcy for the local debtor: in a network game the server
+/// validates and applies it; locally the engine does it right here.
+fn local_declare_bankruptcy(app: &mut App) {
+    if app.net.net_active {
+        net_send(app, NetCmd::Act { a: "bankrupt".into(), space: None });
+    } else if let Some(g) = app.game.as_mut() {
+        if let Some(p) = g.debt.as_ref().map(|d| d.p) {
+            g.declare_bankruptcy();
+            g.resume_after_bankrupt(p);
+        }
+    }
+}
+
 /// Bid amount for a +step button: open at the step, otherwise raise over it.
 pub fn auc_bid_amount(g: &Game, step: u32) -> u32 {
     let base = g.auction.as_ref().map(|a| a.high_bid).unwrap_or(0);
@@ -350,9 +386,10 @@ pub fn trade_reset(app: &mut App) {
     app.trade.get_jail = 0;
     if let Some(g) = app.game.as_ref() {
         let n = g.players.len();
-        let mut t = g.current;
+        let base = menu_actor(app);
+        let mut t = base;
         for k in 1..=n {
-            let i = (g.current + k) % n;
+            let i = (base + k) % n;
             if g.players[i].alive { t = i; break; }
         }
         app.trade.target = t;
@@ -362,7 +399,7 @@ pub fn trade_reset(app: &mut App) {
 pub fn trade_cycle_target(app: &mut App, dir: i32) {
     if let Some(g) = app.game.as_ref() {
         let n = g.players.len();
-        let cur = g.current;
+        let cur = menu_actor(app);
         let mut t = app.trade.target;
         for _ in 0..n {
             t = (t as i64 + dir as i64).rem_euclid(n as i64) as usize;
@@ -381,7 +418,7 @@ pub fn trade_cycle_target(app: &mut App, dir: i32) {
 pub fn trade_toggle_jail(app: &mut App, side: usize, dir: i32) {
     let (cur, max) = {
         let g = app.game.as_ref().unwrap();
-        let t = if side == 0 { g.current } else { app.trade.target.min(g.players.len() - 1) };
+        let t = if side == 0 { menu_actor(app) } else { app.trade.target.min(g.players.len() - 1) };
         let cur = if side == 0 { app.trade.give_jail } else { app.trade.get_jail };
         (cur as i64, g.jail_cards(t) as i64)
     };
@@ -397,8 +434,8 @@ pub fn open_trade_menu(app: &mut App) {
     app.mort_menu = false; app.build_menu = false;
     trade_reset(app);
     if app.net.net_active {
-        if let Some(g) = app.game.as_ref() {
-            if app.trade.target == g.current {
+        if let Some(_g) = app.game.as_ref() {
+            if app.trade.target == menu_actor(app) {
                 trade_cycle_target(app, 1);
             }
         }
@@ -438,7 +475,7 @@ pub fn offer_summary(spaces: &[usize], cash: u32, jail: u32) -> String {
 pub fn trade_propose(app: &mut App) {
     let (from, to) = {
         let g = app.game.as_ref().unwrap();
-        (g.current, app.trade.target.min(g.players.len() - 1))
+        (menu_actor(app), app.trade.target.min(g.players.len() - 1))
     };
     if app.net.net_active {
         // the server owns the game: send the intention, keep waiting for
@@ -489,7 +526,7 @@ pub fn trade_propose(app: &mut App) {
 pub fn trade_finish(app: &mut App, accept: bool) {
     let (from, to) = {
         let g = app.game.as_ref().unwrap();
-        (g.current, app.trade.target.min(g.players.len() - 1))
+        (menu_actor(app), app.trade.target.min(g.players.len() - 1))
     };
     let g = app.game.as_mut().unwrap();
     if accept {
@@ -811,7 +848,7 @@ pub fn rules_menu_hitctx(app: &App, panel: bool) -> ui::HitCtx {
                 bld_rows: 0,
         w: W, h: H, buy: false, buy_rect: ui::ig::buy_slot(W, H), end: false,
         mort: false, mort_rows: 0, opt_open: false, game_over: false,
-        trade: false, trade_await: false, trade_rows: 0,
+        trade: false, trade_await: false, trade_rows: 0, debt_banner: false,
         net_popup: false, net_panel: panel, rules_menu: true, auc: false,
         roll_pill: false, roll_text: String::new(),
         deed_rects: Vec::new(), player_cards: Vec::new(), inspect_rect: None,
@@ -1523,7 +1560,7 @@ pub fn human_build(app: &mut App) {
 pub enum Key {
     Left, Right, Up, Down, Enter, Escape, Backspace, Tab, Space,
     Ctrl, Equal, Minus,
-    A, B, C, E, H, J, M, N, P, T, U, V, X, Y,
+    A, B, C, E, H, J, K, M, N, P, T, U, V, X, Y,
     Key1, Key2, Key3, Key4,
 }
 
@@ -1685,6 +1722,15 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
         // ---------------- input & logic ----------------
         let mut want_build = false;
         let human_turn = app.game.as_ref().map(|g| g.phase != Phase::GameOver && !g.cur().is_ai()).unwrap_or(false);
+        // during a debt this client's seat is the debtor: the M/T/B menus and
+        // the bankruptcy button belong to them, even when it is not their turn
+        let debt_menu = {
+            let g = app.game.as_ref();
+            g.map(|g| g.phase == Phase::Debt && g.debt.as_ref().map(|d| {
+                if app.net.net_active { d.p == app.net.seat }
+                else { g.players[d.p].kind == Kind::Human }
+            }).unwrap_or(false)).unwrap_or(false)
+        };
         // modal menus block game hotkeys so nothing fires behind them
         let modal = app.opt_open || app.mort_menu || app.build_menu || app.trade.open
             || app.net.popup.is_some() || app.net.screen == NetScreen::Panel;
@@ -1694,8 +1740,23 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 let g = app.game.as_ref().unwrap();
                 g.phase != Phase::GameOver && g.cur().is_ai()
             };
+            // a debt can open against an AI player who is NOT the current
+            // one ("collect from each player" card): the AI policy resolves
+            // it even while a human is mid-turn
+            let debt_ai = {
+                let g = app.game.as_ref().unwrap();
+                g.phase == Phase::Debt
+                    && g.debt.as_ref().map(|d| g.players[d.p].is_ai()).unwrap_or(false)
+            };
+            // an auction can run while the current player is human (they
+            // passed on a buy): the AI bidders must still act
+            let auc_ai = {
+                let g = app.game.as_ref().unwrap();
+                g.phase == Phase::Auction
+                    && g.auction.as_ref().map(|a| g.players[a.turn].is_ai()).unwrap_or(false)
+            };
 
-            if cur_ai && !anim_active && !app.net.net_active {
+            if (cur_ai || debt_ai || auc_ai) && !anim_active && !app.net.net_active {
                 app.ai_timer -= dt;
                 if app.ai_timer <= 0.0 {
                     app.ai_timer = 0.85;
@@ -1790,6 +1851,13 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                             }
                             if inp.pressed_key(Key::P) {
                                 app.game.as_mut().unwrap().pass_buy();
+                            }
+                        }
+                        Phase::Debt => {
+                            // K: the debtor declares bankruptcy when raising
+                            // the money is hopeless (the banner button too)
+                            if inp.pressed_key(Key::K) && debt_menu {
+                                local_declare_bankruptcy(app);
                             }
                         }
                         Phase::Auction => {
@@ -2266,11 +2334,12 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 let end_show = g.phase == Phase::Roll && g.awaiting_end && !g.cur().is_ai()
                     && my_seat_turn && !anim_active;
                 let tgt = app.trade.target.min(g.players.len() - 1);
+                let actor = menu_actor(app);
                 let tr = if app.trade.open {
-                    g.player_props(g.current).len().max(g.player_props(tgt).len())
+                    g.player_props(actor).len().max(g.player_props(tgt).len())
                 } else { 0 };
                 let auc_showing = g.phase == Phase::Auction;
-                (human_buy && g.buy_space.is_some(), end_show, g.player_props(g.current).len(),
+                (human_buy && g.buy_space.is_some(), end_show, g.player_props(actor).len(),
                  g.phase == Phase::GameOver, tr, auc_showing)
             };
             // The prompt pill doubles as a ROLL button: clickable exactly when
@@ -2325,9 +2394,10 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 app.opt_open = !app.opt_open;
                 if app.opt_open { app.mort_menu = false; app.build_menu = false; trade_clear(app); }
             }
-            // T opens/closes the trade menu: your turn only, no buy popup up
+            // T opens/closes the trade menu: your turn only (or: you are the
+            // debtor raising the money), no buy popup up
             if inp.pressed_key(Key::T)
-                && human_turn && !anim_active && !buy_showing && app.net.popup.is_none()
+                && (human_turn || debt_menu) && !anim_active && !buy_showing && app.net.popup.is_none()
             {
                 if app.net.net_active && app.trade.await_resp {
                     // T while waiting: withdraw the pending network offer
@@ -2341,13 +2411,14 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
             }
             let hctx = ui::HitCtx {
                 bld: app.build_menu,
-                bld_rows: app.game.as_ref().map(|g| g.build_menu_spaces(g.current).len()).unwrap_or(0),
+                bld_rows: app.game.as_ref().map(|g| g.build_menu_spaces(menu_actor(app)).len()).unwrap_or(0),
                 w: W, h: H,
                 buy: buy_showing,
                 buy_rect: ui::ig::buy_slot(W, H),
                 end: end_show,
                 mort: app.mort_menu,
                 mort_rows,
+                debt_banner: debt_menu,
                 opt_open: app.opt_open,
                 game_over,
                 trade: app.trade.open,
@@ -2414,6 +2485,12 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                             net_send(app, NetCmd::Act { a: "buy".into(), space: None });
                         } else if let Some(g) = app.game.as_mut() {
                             g.do_buy(g.current);
+                        }
+                    }
+                    IHit::DebtBankrupt => {
+                        // the banner button belongs to the debtor's seat only
+                        if debt_menu {
+                            local_declare_bankruptcy(app);
                         }
                     }
                     IHit::Pass => {
@@ -2488,15 +2565,16 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     IHit::BldUp => app.bld_scroll = app.bld_scroll.saturating_sub(1),
                     IHit::BldDown => {
                         let len = app.game.as_ref()
-                            .map(|g| g.build_menu_spaces(g.current).len()).unwrap_or(0);
+                            .map(|g| g.build_menu_spaces(menu_actor(app)).len()).unwrap_or(0);
                         app.bld_scroll = (app.bld_scroll + 1)
                             .min(len.saturating_sub(ui::ig::BLD_MAX_ROWS));
                     }
                     IHit::BldPlus(k) | IHit::BldSell(k) => {
                         let plus = ihit == IHit::BldPlus(k);
+                        let actor = menu_actor(app);
                         // visible row k -> absolute list position via the scroll
                         let s = match app.game.as_ref() {
-                            Some(g) => g.build_menu_spaces(g.current).get(app.bld_scroll + k).copied(),
+                            Some(g) => g.build_menu_spaces(actor).get(app.bld_scroll + k).copied(),
                             None => None,
                         };
                         if let Some(s) = s {
@@ -2507,7 +2585,7 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                                     space: Some(s),
                                 });
                             } else if let Some(g) = app.game.as_mut() {
-                                let p = g.current;
+                                let p = actor;
                                 let ok = if plus { g.build_house(p, s) } else { g.sell_house(p, s) };
                                 if !ok {
                                     g.log(format!("{} NOT POSSIBLE HERE",
@@ -2518,9 +2596,10 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     }
                     IHit::MortMort | IHit::MortUnmort => {
                         let unm = ihit == IHit::MortUnmort;
+                        let actor = menu_actor(app);
                         let target = {
                             let g = app.game.as_ref().unwrap();
-                            let props = g.player_props(g.current);
+                            let props = g.player_props(actor);
                             if app.mort_sel < props.len() { Some(props[app.mort_sel]) } else { None }
                         };
                         if let Some(s) = target {
@@ -2531,7 +2610,7 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                                     space: Some(s),
                                 });
                             } else if let Some(g) = app.game.as_mut() {
-                                let p = g.current;
+                                let p = actor;
                                 let ok = if unm { g.unmortgage_property(p, s) } else { g.mortgage_property(p, s) };
                                 if !ok {
                                     g.log(if unm { "CANNOT UNMORTGAGE (NOT ENOUGH CASH)".to_string() }
@@ -2613,7 +2692,7 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     IHit::TradeChip(false, i) => {
                         let s = {
                             let g = app.game.as_ref().unwrap();
-                            let p = g.player_props(g.current);
+                            let p = g.player_props(menu_actor(app));
                             p.get(i).copied()
                         };
                         if let Some(s) = s {
@@ -2642,7 +2721,7 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     IHit::TradeCash(side, delta) => {
                         let max = {
                             let g = app.game.as_ref().unwrap();
-                            let t = if side == 0 { g.current } else { app.trade.target.min(g.players.len() - 1) };
+                            let t = if side == 0 { menu_actor(app) } else { app.trade.target.min(g.players.len() - 1) };
                             g.players[t].cash as i64
                         };
                         let cur = if side == 0 { app.trade.cash_out as i64 } else { app.trade.cash_in as i64 };
@@ -2733,13 +2812,15 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
             }
 
             // ---- build / sell menu keyboard ----
-            if inp.pressed_key(Key::B) && human_turn && !anim_active
+            // (selling buildings is also how a debtor raises the money)
+            if inp.pressed_key(Key::B) && (human_turn || debt_menu) && !anim_active
                 && !app.trade.open && app.net.popup.is_none()
                 && (!app.net.net_active
-                    || app.game.as_ref().map(|g| g.current == app.net.seat).unwrap_or(false))
+                    || app.game.as_ref().map(|g| g.current == app.net.seat).unwrap_or(false)
+                    || debt_menu)
                 && app.game.as_ref().map(|g| g.phase != Phase::Auction).unwrap_or(false) {
                 let openable = app.game.as_ref()
-                    .map(|g| !g.build_menu_spaces(g.current).is_empty())
+                    .map(|g| !g.build_menu_spaces(menu_actor(app)).is_empty())
                     .unwrap_or(false);
                 if app.build_menu {
                     app.build_menu = false;
@@ -2766,8 +2847,9 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
             }
 
             // ---- mortgage menu keyboard ----
+            // (mortgaging is the main way a debtor raises the money)
             let mut m_toggled = false;
-            if inp.pressed_key(Key::M) && human_turn && !anim_active && !app.trade.open && app.net.popup.is_none() {
+            if inp.pressed_key(Key::M) && (human_turn || debt_menu) && !anim_active && !app.trade.open && app.net.popup.is_none() {
                 m_toggled = true;
                 if app.mort_menu {
                     app.mort_menu = false; app.build_menu = false;
@@ -2782,14 +2864,14 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
             if app.mort_menu && !m_toggled && app.net.popup.is_none() {
                 let props: Vec<usize> = {
                     let g = app.game.as_ref().unwrap();
-                    g.player_props(g.current)
+                    g.player_props(menu_actor(app))
                 };
                 if props.is_empty() { app.mort_menu = false; app.build_menu = false; }
                 if inp.pressed_key(Key::Up) && app.mort_sel > 0 { app.mort_sel -= 1; }
                 if inp.pressed_key(Key::Down) && app.mort_sel + 1 < props.len() { app.mort_sel += 1; }
                 if !props.is_empty() && app.mort_sel < props.len() {
                     let s = props[app.mort_sel];
-                    let p = app.game.as_ref().unwrap().current;
+                    let p = menu_actor(app);
                     if inp.pressed_key(Key::U) {
                         if app.net.net_active {
                             net_send(app, NetCmd::Act { a: "unmortgage".into(), space: Some(s) });
@@ -2956,6 +3038,7 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     w: W, h: H, buy: buy_showing, buy_rect: ui::ig::buy_slot(W, H), end: end_show, mort: app.mort_menu,
                     mort_rows, opt_open: app.opt_open, game_over,
                     trade: app.trade.open, trade_await: app.trade.await_resp, trade_rows,
+                    debt_banner: debt_menu,
                     net_popup: app.net.popup.is_some(),
                     net_panel: app.net.screen == NetScreen::Panel,
                     rules_menu: app.rules_menu,
@@ -3010,8 +3093,12 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 } else {
                     prompt_for(g, my_turn_net)
                 };
+                let debt_me = g.phase == Phase::Debt && g.debt.as_ref().map(|d| {
+                    if app.net.net_active { d.p == app.net.seat }
+                    else { g.players[d.p].kind == Kind::Human }
+                }).unwrap_or(false);
                 ui::draw_game_ui(fb, W, H, g, &prompt, my_turn_net, ihit, app.time, shoutbox_visible(&app), buy_showing,
-                    auc_showing && auc_my_turn(&app), app.deed_view);
+                    auc_showing && auc_my_turn(&app), app.deed_view, debt_me);
                 if let Some((space, until)) = app.deed_pop {
                     if app.time < until {
                         ui::draw_deed_popup(fb, W, H, g, space);
@@ -3031,19 +3118,20 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         }, ihit);
                 }
                 if app.mort_menu {
-                    ui::draw_mortgage_panel(fb, W, H, g, app.mort_sel, ihit);
+                    ui::draw_mortgage_panel(fb, W, H, g, menu_actor(&app), app.mort_sel, ihit);
                 }
                 // the build menu is its own modal - it must NOT hide inside
                 // the mortgage menu, or it never shows on its own (network
                 // games hit this because the mortgage menu never opens there)
                 if app.build_menu {
                     if let Some(g) = app.game.as_ref() {
-                        ui::draw_build_menu(fb, W, H, g, ihit, app.bld_scroll);
+                        ui::draw_build_menu(fb, W, H, g, menu_actor(&app), ihit, app.bld_scroll);
                     }
                 }
                 if app.trade.open {
                     let tgt = app.trade.target.min(g.players.len() - 1);
-                    let your = g.player_props(g.current);
+                    let actor = menu_actor(&app);
+                    let your = g.player_props(actor);
                     let theirs = g.player_props(tgt);
                     ui::draw_trade_menu(fb, W, H, g, &ui::TradeView {
                         your_props: &your,
@@ -3054,11 +3142,11 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         cash_in: app.trade.cash_in,
                         give_jail: app.trade.give_jail,
                         get_jail: app.trade.get_jail,
-                        your_jail: g.jail_cards(g.current) as u32,
+                        your_jail: g.jail_cards(actor) as u32,
                         their_jail: g.jail_cards(tgt) as u32,
-                        your_name: &g.players[g.current].name,
+                        your_name: &g.players[actor].name,
                         their_name: &g.players[tgt].name,
-                        your_color: g.players[g.current].color,
+                        your_color: g.players[actor].color,
                         their_color: g.players[tgt].color,
                         await_resp: app.trade.await_resp,
                         cur: g.language.cur(),

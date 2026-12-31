@@ -143,7 +143,32 @@ pub const PLAYER_COLORS: [(u8, u8, u8); 4] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
-pub enum Phase { Roll, Buy, Auction, GameOver }
+pub enum Phase { Roll, Buy, Auction, GameOver, Debt }
+
+/// The unresolved payment that put a player into `Phase::Debt`: raise the
+/// money (mortgage, trade, sell buildings) or declare bankruptcy yourself.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Debt {
+    /// seat that owes the money
+    pub p: usize,
+    pub amount: u32,
+    /// creditor seat; None = the bank (taxes, fees, cards)
+    pub to: Option<usize>,
+    /// why ("RENT ON BOARDWALK", "INCOME TAX", ...)
+    pub why: String,
+}
+
+/// The auction currently running, if any (Phase::Auction).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Auction {
+    pub space: usize,
+    pub high_bid: u32,
+    pub high_bidder: Option<usize>,
+    /// seat whose turn to bid or pass out it is
+    pub turn: usize,
+    /// seats that passed out and may no longer act
+    pub out: Vec<usize>,
+}
 
 // ---------- cards ----------
 
@@ -214,7 +239,7 @@ fn chest_deck() -> Vec<(String, CardEffect)> {
 pub struct Game {
     pub players: Vec<Player>,
     pub owner: Vec<Option<usize>>,   // per space
-    pub houses: Vec<u8>,             // per space: 0..3 houses, 4 = hotel
+    pub houses: Vec<u8>,             // per space: 0..4 houses, 5 = hotel
     pub current: usize,
     pub dice: [u32; 2],
     pub last_roll_sum: u32,
@@ -254,6 +279,13 @@ pub struct Game {
     /// The auction currently running, if any (Phase::Auction).
     #[serde(default)]
     pub auction: Option<Auction>,
+    /// The unresolved payment that opened Phase::Debt (None outside Debt).
+    #[serde(default)]
+    pub debt: Option<Debt>,
+    /// When the $50 jail fine opens a debt, the move the fine unlocks is
+    /// deferred here; settle_debt resumes it once the money is raised.
+    #[serde(default)]
+    pub jail_pending_move: Option<usize>,
     #[serde(skip, default = "seed_rng")]
     rng: Rng,
 }
@@ -323,6 +355,8 @@ impl Game {
             rules: Rules::default(),
             pot: 0,
             auction: None,
+            debt: None,
+            jail_pending_move: None,
             jail_holders: [None, None],
             rng: Rng(seed | 1),
         };
@@ -398,12 +432,12 @@ impl Game {
     /// Houses currently standing on the board (a hotel returns its four
     /// houses to the bank, so hotels do not count here).
     pub fn houses_built(&self) -> u32 {
-        self.houses.iter().map(|&h| if h == 4 { 0 } else { h as u32 }).sum()
+        self.houses.iter().map(|&h| if h == 5 { 0 } else { h as u32 }).sum()
     }
 
     /// Hotels currently standing on the board.
     pub fn hotels_built(&self) -> u32 {
-        self.houses.iter().filter(|&&h| h == 4).count() as u32
+        self.houses.iter().filter(|&&h| h == 5).count() as u32
     }
 
     pub fn can_build(&self, p: usize, space: usize) -> bool {
@@ -413,7 +447,7 @@ impl Game {
         let g = t.group.unwrap();
         if !self.group_complete(p, g) { return false; }
         let h = self.houses[space];
-        if h >= 4 { return false; }
+        if h >= 5 { return false; }
         // official: no building while any street of the group is mortgaged
         for i in 0..40 {
             if BOARD[i].group == Some(g) && self.mortgaged[i] { return false; }
@@ -421,8 +455,8 @@ impl Game {
         // official bank supply: 32 houses / 12 hotels, unless the house
         // rule "unlimited housing" is on
         if !self.rules.unlimited_housing {
-            if h < 3 && self.houses_built() >= HOUSE_SUPPLY { return false; }
-            if h == 3 && self.hotels_built() >= HOTEL_SUPPLY { return false; }
+            if h < 4 && self.houses_built() >= HOUSE_SUPPLY { return false; }
+            if h == 4 && self.hotels_built() >= HOTEL_SUPPLY { return false; }
         }
         // official even-build rule: after the build, no lot in the group may
         // differ by more than one building from another (2-2-3 or 0-0-1 are
@@ -460,11 +494,11 @@ impl Game {
         let cost = BOARD[space].house_cost;
         if !self.rules.unlimited_housing {
             let h = self.houses[space];
-            if h < 3 && self.houses_built() >= HOUSE_SUPPLY {
+            if h < 4 && self.houses_built() >= HOUSE_SUPPLY {
                 self.log("BANK HAS NO HOUSES LEFT TO SELL".to_string());
                 return false;
             }
-            if h == 3 && self.hotels_built() >= HOTEL_SUPPLY {
+            if h == 4 && self.hotels_built() >= HOTEL_SUPPLY {
                 self.log("BANK HAS NO HOTELS LEFT TO SELL".to_string());
                 return false;
             }
@@ -474,8 +508,8 @@ impl Game {
         self.houses[space] += 1;
         let h = self.houses[space];
         self.log(format!("{} BUILDS {} ON {} ({} HOUSE{})",
-            self.players[p].name, if h == 4 { "HOTEL" } else { "A HOUSE" },
-            BOARD[space].name, h, if h > 1 { "S" } else { "" }));
+            self.players[p].name, if h == 5 { "HOTEL" } else { "A HOUSE" },
+            BOARD[space].name, h.saturating_sub(1), if h > 2 { "S" } else { "" }));
         true
     }
 
@@ -527,7 +561,7 @@ impl Game {
         if !self.can_sell(p, space) { return false; }
         let gain = BOARD[space].house_cost / 2;
         let v = self.houses[space];
-        if v == 4 {
+        if v == 5 {
             // hotel comes down: its four houses return from the bank stock
             if !self.rules.unlimited_housing && self.houses_built() + 4 > HOUSE_SUPPLY {
                 self.log("BANK HAS NO HOUSES LEFT TO RETURN".to_string());
@@ -541,6 +575,8 @@ impl Game {
             self.players[p].cash += gain;
             self.log(format!("{} SELLS A HOUSE ON {} FOR ${}", self.players[p].name, BOARD[space].name, gain));
         }
+        // the sale may cover an open debt: settle it right away
+        self.check_debt_settled();
         true
     }
 
@@ -554,6 +590,8 @@ impl Game {
         self.mortgaged[space] = true;
         self.log(format!("{} MORTGAGES {} FOR ${}", 
             self.players[p].name, BOARD[space].name, mortgage_value));
+        // the mortgage may cover an open debt: settle it right away
+        self.check_debt_settled();
         true
     }
 
@@ -646,6 +684,8 @@ impl Game {
         self.log(format!("TRADE OK: {} GIVES [{}] + ${}{} FOR [{}] + ${}{}",
             self.players[from].name, list(give), cash_out, jail(give_jail),
             list(get), cash_in, jail(get_jail)));
+        // the incoming cash may cover an open debt: settle it right away
+        self.check_debt_settled();
         true
     }
 
@@ -737,12 +777,21 @@ impl Game {
         }
     }
 
-    /// Returns true if `p` went bankrupt.
+    /// Settle a payment. Returns true when `p` is OUT for good:
+    ///  - the debt was affordable (houses auto-liquidated at half price, as
+    ///    the old automatic behaviour did), or
+    ///  - the player declared bankruptcy (`declare_bankruptcy`).
+    ///
+    /// When the debt CANNOT be settled and the player still has some capital
+    /// left (properties, mortgage value), this opens `Phase::Debt` instead of
+    /// killing them outright: official rules give a debtor every chance to
+    /// raise money - mortgage, trade, sell buildings - and only forces
+    /// bankruptcy when raising is impossible. The debt must be resolved
+    /// before play continues.
     pub fn pay(&mut self, p: usize, to: Option<usize>, amount: u32, why: &str) -> bool {
         if amount == 0 { return false; }
-        // liquidate houses automatically if needed
+        // liquidate houses automatically if needed (highest first, half price)
         while self.players[p].cash < amount {
-            // sell houses (highest first) at half price
             let mut best: Option<(u8, usize)> = None;
             for i in 0..40 {
                 if self.owner[i] == Some(p) && self.houses[i] > 0 {
@@ -762,49 +811,190 @@ impl Game {
             }
         }
         if self.players[p].cash >= amount {
-            self.players[p].cash -= amount;
-            if let Some(o) = to {
-                self.players[o].cash += amount;
-            } else if self.rules.free_parking == FreeParkingRule::TaxPot {
+            // pay now; the Debt bookkeeping (phase, awaiting_end) happens
+            // inside settle_debt when a debt is actually open
+            self.pay_now(p, to, amount, why);
+            self.settle_debt(p);
+            return false;
+        }
+        // short on cash: is ANY way out left? Buildings (the automatic
+        // liquidation may have been blocked by the even-build rule),
+        // mortgages and other players' property are tradeable capital.
+        let mut can_raise = (0..40).any(|i| self.owner[i] == Some(p) && self.houses[i] > 0);
+        if !can_raise {
+            for i in 0..40 {
+                if self.owner[i] == Some(p) && !self.mortgaged[i] {
+                    can_raise = true;
+                    break;
+                }
+            }
+        }
+        if !can_raise {
+            for i in 0..self.players.len() {
+                if i != p && self.players[i].alive && i != self.current {
+                    can_raise = true;
+                    break;
+                }
+            }
+        }
+        // during the AI's own auction the AI is the bidder, not a trade
+        // partner; while a human bid it is one (a creditor can accept a
+        // property for the debt in principle - keep it simple: they can)
+        if !can_raise && self.phase == Phase::Auction {
+            let bidder = self.auction.as_ref().map(|a| a.turn);
+            if bidder != Some(p) {
+                for i in 0..self.players.len() {
+                    if i != p && i != self.current && self.players[i].alive {
+                        can_raise = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if can_raise {
+            // official rules: the debtor raises the money themselves
+            self.debt = Some(Debt { p, amount, to, why: why.to_string() });
+            self.phase = Phase::Debt;
+            self.log(format!("{} OWES ${} ({}) - RAISE THE MONEY: MORTGAGE [M] OR TRADE [T], OR DECLARE BANKRUPTCY",
+                self.players[p].name, amount, why));
+            false
+        } else {
+            // no assets and no trade partners: bankruptcy is certain
+            self.bankrupt_out(p, to);
+            true
+        }
+    }
+
+    /// The debtor declares bankruptcy themselves: everything goes to the
+    /// creditor (or back to the bank). Returns the creditor seat (None =
+    /// the bank) so callers can resume the right flow afterwards.
+    pub fn declare_bankruptcy(&mut self) -> Option<usize> {
+        let d = match self.debt.take() { Some(d) => d, None => return None };
+        let to = d.to;
+        self.jail_pending_move = None;
+        self.bankrupt_out(d.p, to);
+        to
+    }
+
+    /// After a bankruptcy (declared or forced): hand the game on. The
+    /// debtor need not be the current player (a "collect from each player"
+    /// card can bankrupt someone else mid-turn); in that case the current
+    /// player's move is already resolved and their turn simply wraps up.
+    pub fn resume_after_bankrupt(&mut self, p: usize) {
+        if self.check_winner() { return; }
+        if self.phase == Phase::Auction { return; } // a running auction resumes on its own
+        self.phase = Phase::Roll;
+        self.doubles_count = 0;
+        if p == self.current {
+            self.next_player();
+        } else {
+            self.awaiting_end = true;
+        }
+    }
+
+    /// After any cash-raising action (mortgage, building sale, trade),
+    /// settle the open debt automatically once the cash covers it.
+    fn check_debt_settled(&mut self) {
+        if self.phase == Phase::Debt {
+            if let Some(d) = &self.debt {
+                let (p, amt) = (d.p, d.amount);
+                if self.players[p].cash >= amt {
+                    self.settle_debt(p);
+                }
+            }
+        }
+    }
+
+    /// Take everything out of a player and hand it over. `to`: creditor seat
+    /// or None (the bank). The player is out of the game.
+    fn bankrupt_out(&mut self, p: usize, to: Option<usize>) {
+        if !self.players[p].alive { return; }
+        // held Get Out of Jail Free cards are assets: they follow the
+        // properties to the creditor, or return to the box
+        for hc in self.jail_holders.iter_mut() {
+            if *hc == Some(p) { *hc = to; }
+        }
+        let remaining = self.players[p].cash;
+        match to {
+            Some(o) => {
+                self.players[o].cash += remaining;
+                for i in 0..40 {
+                    if self.owner[i] == Some(p) {
+                        self.houses[i] = 0;
+                        self.owner[i] = Some(o);
+                    }
+                }
+            }
+            None => {
+                for i in 0..40 {
+                    if self.owner[i] == Some(p) {
+                        self.houses[i] = 0;
+                        self.owner[i] = None;
+                    }
+                }
+            }
+        }
+        self.players[p].cash = 0;
+        self.players[p].alive = false;
+        self.players[p].bankrupt_turn = self.turn_no;
+        self.log(format!("*** {} IS BANKRUPT! ***", self.players[p].name));
+    }
+
+    /// Move the money and log the payment. Pure bookkeeping: no phase or
+    /// debt changes (those are settle_debt's job).
+    fn pay_now(&mut self, p: usize, to: Option<usize>, amount: u32, why: &str) {
+        self.players[p].cash -= amount;
+        match to {
+            Some(o) => { self.players[o].cash += amount; }
+            None if self.rules.free_parking == FreeParkingRule::TaxPot => {
                 // house rule: taxes/fines/fees never reach the bank, they
                 // collect in the free-parking pot instead
                 self.pot += amount;
             }
-            self.log(format!("{} PAYS ${} {}{}", self.players[p].name, amount, why,
-                match to { Some(o) => format!(" TO {}", self.players[o].name), None => String::new() }));
-            false
-        } else {
-            // bankrupt: transfer everything
-            // held Get Out of Jail Free cards are assets: they follow the
-            // properties to the creditor, or return to the box
-            for hc in self.jail_holders.iter_mut() {
-                if *hc == Some(p) { *hc = to; }
-            }
-            let remaining = self.players[p].cash;
-            match to {
-                Some(o) => {
-                    self.players[o].cash += remaining;
-                    for i in 0..40 {
-                        if self.owner[i] == Some(p) {
-                            self.houses[i] = 0;
-                            self.owner[i] = Some(o);
-                        }
-                    }
-                }
-                None => {
-                    for i in 0..40 {
-                        if self.owner[i] == Some(p) {
-                            self.houses[i] = 0;
-                            self.owner[i] = None;
-                        }
-                    }
-                }
-            }
-            self.players[p].alive = false;
-            self.players[p].bankrupt_turn = self.turn_no;
-            self.log(format!("*** {} IS BANKRUPT! ***", self.players[p].name));
-            true
+            None => {}
         }
+        self.log(format!("{} PAYS ${} {}{}", self.players[p].name, amount, why,
+            match to { Some(o) => format!(" TO {}", self.players[o].name), None => String::new() }));
+    }
+
+    /// The debt is settled (cash covers it): return play to Phase::Roll and
+    /// wrap up the interrupted turn.
+    fn settle_debt(&mut self, p: usize) {
+        if self.debt.is_none() { return; }
+        self.debt = None;
+        self.phase = Phase::Roll;
+        // a deferred jail-fine move resumes now that the money is raised
+        if let Some(dest) = self.jail_pending_move.take() {
+            self.move_player(p, dest);
+            self.resolve_tile(p, 0);
+            self.after_move(false);
+            return;
+        }
+        // the debt interrupted this player's move: once paid the turn is
+        // wrapped up (trade/mortgage/build time, then END TURN). While an
+        // auction or a buy decision is still pending (auction winner pays
+        // its bid; a rent debt can coincide with a buy via a card), the
+        // turn resumes where it left off.
+        if self.auction.is_none() {
+            self.awaiting_end = true;
+        }
+        let _ = p;
+    }
+
+    /// Cash on hand + mortgage value of every unmortgaged property +
+    /// building sales: how much money the player could still raise.
+    pub fn raisable(&self, p: usize) -> i64 {
+        let mut v = self.players[p].cash as i64;
+        for i in 0..40 {
+            if self.owner[i] == Some(p) {
+                if !self.mortgaged[i] { v += BOARD[i].price as i64 / 2; }
+                let h = self.houses[i];
+                // hotel (5) counts as 4 houses for sale value; 0..4 are houses
+                let hval = if h == 5 { 4 } else { h as i64 };
+                v += hval * (BOARD[i].house_cost as i64 / 2);
+            }
+        }
+        v
     }
 
     pub fn send_to_jail(&mut self, p: usize) {
@@ -838,8 +1028,8 @@ impl Game {
     pub fn roll(&mut self) {
         // while END TURN is pending the player must end first - no second roll
         if self.awaiting_end { return; }
-        // no rolling while a buy decision or an auction is open
-        if self.phase == Phase::Buy || self.phase == Phase::Auction || self.phase == Phase::GameOver { return; }
+        // no rolling while a buy decision, an auction or a debt is open
+        if self.phase == Phase::Buy || self.phase == Phase::Auction || self.phase == Phase::Debt || self.phase == Phase::GameOver { return; }
         let p = self.current;
         let in_jail = self.players[p].in_jail;
         let [a, b] = self.roll_dice();
@@ -862,6 +1052,12 @@ impl Game {
                 self.players[p].jail_turns = 0;
                 if self.pay(p, None, 50, "JAIL FINE") {
                     self.finish_jail_bankrupt();
+                    return;
+                }
+                // the fine may have opened Phase::Debt: the move the fine
+                // unlocks is deferred until the money is raised (settle_debt)
+                if self.phase == Phase::Debt {
+                    self.jail_pending_move = Some((a + b) as usize);
                     return;
                 }
                 self.move_player(p, (a + b) as usize);
@@ -887,8 +1083,11 @@ impl Game {
     }
 
     fn after_move(&mut self, dbl: bool) {
-        // if phase changed to Buy, stop here (waiting for decision)
-        if self.phase == Phase::Buy || self.phase == Phase::Auction || self.phase == Phase::GameOver { return; }
+        // if phase changed to Buy, stop here (waiting for decision); the same
+        // goes for a Debt the move may have opened (the debtor resolves it
+        // before play continues)
+        if self.phase == Phase::Buy || self.phase == Phase::Auction
+            || self.phase == Phase::Debt || self.phase == Phase::GameOver { return; }
         let p = self.current;
         // went bankrupt while resolving the tile (tax, rent, card): the turn
         // must never wait for a dead player - hand over immediately, which
@@ -1034,25 +1233,27 @@ impl Game {
             TileKind::Property | TileKind::Railroad | TileKind::Utility => {
                 match self.owner[space] {
                     None => {
-                        if t.price <= self.players[p].cash {
-                            if self.players[p].is_ai() {
-                                if self.ai_wants_buy(p, space) {
-                                    // buy directly: roll() will run after_move once
-                                    self.buy_at(p, space);
-                                } else {
-                                    self.log(format!("{} DECIDES NOT TO BUY {}", self.players[p].name, t.name));
-                                    // official rules: a declined property is auctioned
-                                    if self.rules.auctions {
-                                        self.start_auction(space);
-                                    }
-                                }
+                        // official rules: a human may bid to buy even when short
+                        // on cash - the money can come from mortgages or trades
+                        // while the popup is up. Only an AI decides on its own
+                        // and skips properties it plainly cannot afford.
+                        if self.players[p].is_ai() && t.price > self.players[p].cash {
+                            self.log(format!("{} DECIDES NOT TO BUY {} (CANNOT AFFORD)", self.players[p].name, t.name));
+                        } else if self.players[p].is_ai() {
+                            if self.ai_wants_buy(p, space) {
+                                // buy directly: roll() will run after_move once
+                                self.buy_at(p, space);
                             } else {
-                                self.phase = Phase::Buy;
-                                self.buy_space = Some(space);
-                                self.log(format!("{} IS FOR SALE: ${}. [B] BUY OR [P] PASS", t.name, t.price));
+                                self.log(format!("{} DECIDES NOT TO BUY {}", self.players[p].name, t.name));
+                                // official rules: a declined property is auctioned
+                                if self.rules.auctions {
+                                    self.start_auction(space);
+                                }
                             }
                         } else {
-                            self.log(format!("{} CANNOT AFFORD {} (${}/{})", self.players[p].name, t.name, self.players[p].cash, t.price));
+                            self.phase = Phase::Buy;
+                            self.buy_space = Some(space);
+                            self.log(format!("{} IS FOR SALE: ${}. [B] BUY OR [P] PASS", t.name, t.price));
                         }
                     }
                     Some(o) if o == p => {}
@@ -1094,13 +1295,27 @@ impl Game {
         }
     }
 
-    pub fn do_buy(&mut self, p: usize) {
-        if let Some(space) = self.buy_space.take() {
-            self.buy_at(p, space);
-            self.phase = Phase::Roll;
-            let dbl = self.dice[0] == self.dice[1];
-            self.after_move(dbl);
+    /// Whether the current buy decision can be paid for right now.
+    pub fn can_buy_now(&self) -> bool {
+        match self.buy_space {
+            Some(s) => self.players[self.current].cash >= BOARD[s].price,
+            None => false,
         }
+    }
+
+    pub fn do_buy(&mut self, p: usize) {
+        // only take the decision when the cash is actually there: clicking
+        // BUY while short on cash must keep the popup open (the money can
+        // still come from mortgages or trades)
+        let space = match self.buy_space {
+            Some(s) if self.players[p].cash >= BOARD[s].price => s,
+            _ => return,
+        };
+        self.buy_space = None;
+        self.buy_at(p, space);
+        self.phase = Phase::Roll;
+        let dbl = self.dice[0] == self.dice[1];
+        self.after_move(dbl);
     }
 
     pub fn pass_buy(&mut self) {
@@ -1165,8 +1380,12 @@ impl Game {
             return true;
         }
         let mut nxt = self.next_alive_after(a.turn);
-        // cycle through the players who did not pass out
-        while remaining.contains(&nxt) == false { nxt = self.next_alive_after(nxt); }
+        // cycle through the players who did not pass out; re-bidding is
+        // legal so a seat may be asked again (the high bid only moves UP).
+        // A seat that dropped out mid-auction is handled by the server: the
+        // disconnect handler passes the auction turn on, so this loop can
+        // never spin on a silent seat.
+        while !remaining.contains(&nxt) { nxt = self.next_alive_after(nxt); }
         // turn back around to the highest bidder: nobody wants to raise more
         if Some(nxt) == a.high_bidder {
             self.finish_auction(&a);
@@ -1251,6 +1470,10 @@ impl Game {
                 for i in 0..self.players.len() {
                     if i != p && self.players[i].alive {
                         self.pay(i, Some(p), a, &format!("{} CARD", deck));
+                        // a payer short on cash opens Phase::Debt: stop here,
+                        // the debt is resolved before play continues (the
+                        // remaining payers settle when the turn resumes)
+                        if self.phase == Phase::Debt { break; }
                     }
                 }
             }
@@ -1258,6 +1481,8 @@ impl Game {
                 for i in 0..self.players.len() {
                     if i != p && self.players[i].alive {
                         if self.pay(p, Some(i), a, &format!("{} CARD", deck)) { self.bankrupt_end(p); break; }
+                        // short on cash: the debt opens, stop paying further
+                        if self.phase == Phase::Debt { break; }
                     }
                 }
             }
@@ -1297,7 +1522,7 @@ impl Game {
                             None => self.try_buy_or_nothing(p, s, true),
                             Some(o) if o != p => {
                                 let r = self.last_roll_sum * 10;
-                                if self.pay(p, Some(o), r, "10X DICE RENT ON UTILITY") { self.bankrupt_end(p); }
+                                if self.pay(p, Some(o), r, "10X DICE RENT ON UTILITY") { self.bankrupt_end_to(p, o); }
                             }
                             _ => {}
                         }
@@ -1335,14 +1560,16 @@ impl Game {
     /// AI decides immediately; humans get a buy decision.
     fn try_buy_or_nothing(&mut self, p: usize, s: usize, _util: bool) {
         let t = &BOARD[s];
-        if t.price > self.players[p].cash {
-            self.log(format!("{} CANNOT AFFORD {}", self.players[p].name, t.name));
+        if self.players[p].is_ai() && t.price > self.players[p].cash {
+            self.log(format!("{} DECIDES NOT TO BUY {} (CANNOT AFFORD)", self.players[p].name, t.name));
             return;
         }
         if self.players[p].is_ai() {
             if self.ai_wants_buy(p, s) { self.buy_at(p, s); }
             else { self.log(format!("{} DECIDES NOT TO BUY {}", self.players[p].name, t.name)); }
         } else {
+            // humans get the full buy decision even when short on cash:
+            // mortgage or trade to raise the money, then BUY
             self.phase = Phase::Buy;
             self.buy_space = Some(s);
             self.log(format!("{} IS FOR SALE: ${}. [B] BUY OR [P] PASS", t.name, t.price));
@@ -1351,6 +1578,8 @@ impl Game {
 
     pub fn pay_jail_fee(&mut self) {
         let p = self.current;
+        // a debt blocks everything: resolve it before paying the fine
+        if self.phase == Phase::Debt { return; }
         if self.players[p].in_jail && self.players[p].cash >= 50 {
             self.players[p].cash -= 50;
             self.players[p].in_jail = false;
@@ -1385,6 +1614,63 @@ impl Game {
     pub fn ai_next_action(&mut self) {
         let p = self.current;
         match self.phase {
+            Phase::Debt => {
+                // the debtor raises what it can. Official order: buildings
+                // go back to the bank first (half price), then mortgages;
+                // a trade is offered when those do not cover it. The debtor
+                // need not be the current player (a rent debt can open
+                // during another player's move) - the seat that owes acts.
+                let Some(d) = self.debt.clone() else { return };
+                let p = d.p;
+                if self.players[p].cash >= d.amount {
+                    self.settle_debt(p);
+                    return;
+                }
+                // sell one building per action (highest stack first, the
+                // even-build gate in can_sell keeps the rule honest)
+                let mut best: Option<(u8, usize)> = None;
+                for i in 0..40 {
+                    if self.owner[i] == Some(p) && self.houses[i] > 0 && self.can_sell(p, i) {
+                        if best.map(|b| self.houses[i] > b.0).unwrap_or(true) {
+                            best = Some((self.houses[i], i));
+                        }
+                    }
+                }
+                if let Some((_, i)) = best {
+                    self.sell_house(p, i);
+                    return;
+                }
+                // mortgage everything unmortgaged (one per action so the
+                // player sees it happen step by step)
+                for i in 0..40 {
+                    if self.can_mortgage(p, i) {
+                        self.mortgage_property(p, i);
+                        return;
+                    }
+                }
+                // still short: try to trade a property for cash with a player
+                // who can pay (only unmortgaged, no buildings)
+                if self.players[p].cash < d.amount {
+                    let props = self.player_props(p);
+                    for &s in &props {
+                        if self.mortgaged[s] || self.houses[s] > 0 { continue; }
+                        for o in 0..self.players.len() {
+                            if o == p || !self.players[o].alive { continue; }
+                            if self.players[o].cash < d.amount.saturating_sub(self.players[p].cash) { continue; }
+                            if self.ai_trade_accepts(o, p, &[s], &[], 0, d.amount - self.players[p].cash, 0, 0) {
+                                self.exec_trade(p, o, &[s], &[], 0, d.amount - self.players[p].cash, 0, 0);
+                                if self.players[p].cash >= d.amount { self.settle_debt(p); }
+                                return;
+                            }
+                        }
+                    }
+                }
+                // nothing left to raise: declare bankruptcy yourself
+                if self.players[p].cash < d.amount {
+                    self.declare_bankruptcy();
+                    self.resume_after_bankrupt(p);
+                }
+            }
             Phase::Buy => {
                 if let Some(space) = self.buy_space {
                     if self.ai_wants_buy(p, space) { self.do_buy(p); } else { self.pass_buy(); }
@@ -1411,6 +1697,8 @@ impl Game {
                     self.end_turn();
                     return;
                 }
+                // a debt may have opened during the AI's own move resolution:
+                // the Debt arm above handles it on the next tick
                 let pl = &self.players[p];
                 if pl.in_jail {
                     // pay jail fee if rich or late game; else try doubles
@@ -1518,21 +1806,6 @@ impl Default for Rules {
     fn default() -> Self {
         Rules { auctions: true, go_landing_bonus: false, unlimited_housing: false, allow_uneven_build: false, free_parking: FreeParkingRule::TaxPot }
     }
-}
-
-/// One running auction. Bidding goes seat by seat; a player may raise the
-/// bid or pass out. The auction ends when one bidder is left (they win at
-/// the current high bid) or when the turn comes back around to the highest
-/// bidder without anyone raising (same result). No bids at all = unsold.
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct Auction {
-    pub space: usize,
-    pub high_bid: u32,
-    pub high_bidder: Option<usize>,
-    /// seat whose turn to bid or pass out it is
-    pub turn: usize,
-    /// seats that passed out and may no longer act
-    pub out: Vec<usize>,
 }
 
 /// Minimum bid step and the bank supply limits (official rules).

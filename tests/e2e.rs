@@ -161,7 +161,44 @@ async fn full_game_over_websocket() {
                             }
                             Phase::Buy if game.current == 0 && game.seq != last_seq_a => {
                                 last_seq_a = game.seq;
-                                a.send(text(&C2S::Act { a: "buy".into(), space: None })).await.unwrap();
+                                // buy only when the cash is there: a short-on-cash
+                                // buy is rejected by the server (the decision
+                                // stays open for mortgaging/trading), and the
+                                // test policy simply passes instead
+                                let msg = if game.can_buy_now() {
+                                    C2S::Act { a: "buy".into(), space: None }
+                                } else {
+                                    C2S::Act { a: "pass".into(), space: None }
+                                };
+                                a.send(text(&msg)).await.unwrap();
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                            }
+                            // auctions: pass out (deterministic test policy);
+                            // without this the game would stall whenever a
+                            // buy decision opens one
+                            Phase::Auction if game.auction.as_ref().map(|x| x.turn == 0).unwrap_or(false)
+                                && game.seq != last_seq_a => {
+                                last_seq_a = game.seq;
+                                a.send(text(&C2S::Auction { amount: None })).await.unwrap();
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                            }
+                            // a debt on seat 0: raise the money by mortgaging,
+                            // or declare bankruptcy when there is nothing left
+                            Phase::Debt if game.debt.as_ref().map(|d| d.p == 0).unwrap_or(false)
+                                && game.seq != last_seq_a => {
+                                last_seq_a = game.seq;
+                                let msg = if game.raisable(0) as u32 >= game.debt.as_ref().unwrap().amount {
+                                    // mortgage the cheapest unmortgaged property
+                                    let s = (0..40usize).filter(|&i| game.can_mortgage(0, i))
+                                        .min_by_key(|&i| BOARD[i].price);
+                                    match s {
+                                        Some(s) => C2S::Act { a: "mortgage".into(), space: Some(s) },
+                                        None => C2S::Act { a: "bankrupt".into(), space: None },
+                                    }
+                                } else {
+                                    C2S::Act { a: "bankrupt".into(), space: None }
+                                };
+                                a.send(text(&msg)).await.unwrap();
                                 tokio::time::sleep(Duration::from_millis(40)).await;
                             }
                             _ => {}
@@ -196,7 +233,36 @@ async fn full_game_over_websocket() {
                             }
                             Phase::Buy if game.current == 1 && game.seq != last_seq_b => {
                                 last_seq_b = game.seq;
-                                b.send(text(&C2S::Act { a: "buy".into(), space: None })).await.unwrap();
+                                let msg = if game.can_buy_now() {
+                                    C2S::Act { a: "buy".into(), space: None }
+                                } else {
+                                    C2S::Act { a: "pass".into(), space: None }
+                                };
+                                b.send(text(&msg)).await.unwrap();
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                            }
+                            // auctions: pass out (deterministic test policy)
+                            Phase::Auction if game.auction.as_ref().map(|x| x.turn == 1).unwrap_or(false)
+                                && game.seq != last_seq_b => {
+                                last_seq_b = game.seq;
+                                b.send(text(&C2S::Auction { amount: None })).await.unwrap();
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                            }
+                            // a debt on seat 1: same policy as seat 0
+                            Phase::Debt if game.debt.as_ref().map(|d| d.p == 1).unwrap_or(false)
+                                && game.seq != last_seq_b => {
+                                last_seq_b = game.seq;
+                                let msg = if game.raisable(1) as u32 >= game.debt.as_ref().unwrap().amount {
+                                    let s = (0..40usize).filter(|&i| game.can_mortgage(1, i))
+                                        .min_by_key(|&i| BOARD[i].price);
+                                    match s {
+                                        Some(s) => C2S::Act { a: "mortgage".into(), space: Some(s) },
+                                        None => C2S::Act { a: "bankrupt".into(), space: None },
+                                    }
+                                } else {
+                                    C2S::Act { a: "bankrupt".into(), space: None }
+                                };
+                                b.send(text(&msg)).await.unwrap();
                                 tokio::time::sleep(Duration::from_millis(40)).await;
                             }
                             _ => {}

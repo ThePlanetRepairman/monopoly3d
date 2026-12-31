@@ -14,8 +14,14 @@ fn default_rule_is_tax_pot() {
 fn tax_pot_collects_fees_and_resets_on_landing() {
     let mut g = two();
     assert_eq!(g.pot, 0);
-    // taxes / fines / fees collect in the pot (pay returns true on bankruptcy)
+    // give player 0 enough cash to cover the fees without going into debt
+    // (a fresh player with no assets and no trade partners is bankrupt on
+    // any unpayable fee - that is the new official-rules behaviour)
+    g.players[0].cash = 1500;
+    // taxes / fines / fees collect in the pot (pay returns true only when
+    // the player is out for good; an affordable debt settles immediately)
     assert!(!g.pay(0, None, 200, "income tax"));
+    assert_eq!(g.phase, monopoly3d_lib::game::Phase::Roll);
     assert!(!g.pay(0, None, 50, "jail fine"));
     assert_eq!(g.pot, 250);
     // rents go to players, never into the pot
