@@ -22,9 +22,12 @@ No Rust toolchain, no build step. Download, `chmod +x <file>`, run:
   the dedicated server for x86-64 Linux. Hosts online games **and serves
   the whole browser client**: players just open
   `http://your-machine:7777/` — zero install for them.
-* **[monopoly3d-server-aarch64-linux-v0.9.1](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.9.1/monopoly3d-server-aarch64-linux-v0.9.1)** (~14 MB) —
+* **[monopoly3d-server-aarch64-linux-v0.8.9](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.9/monopoly3d-server-aarch64-linux-v0.8.9)** (~14 MB) —
   the same server for ARM64 Linux (Raspberry Pi 4/5 with 64-bit OS, ARM
-  cloud instances, ...).
+  cloud instances, ...). *Still on v0.8.9: the v0.9.x changes are client-side
+  + server logic with no ARM-specific breakage, but no v0.9.1 aarch64 binary
+  has been built yet — build it on the ARM machine and attach it to the
+  v0.9.1 release.*
 
 Self-contained by design: the client embeds all four language board prints
 (zlib-compressed at compile time, ~1.2 MB each) plus the title-deed card art
