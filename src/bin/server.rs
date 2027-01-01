@@ -1020,7 +1020,10 @@ async fn handle_message(
             let pl = &game.players[seat];
             // a debtor may act while their debt is open even when it is not
             // their turn (raising the money is the whole point)
-            let debtor_ok = a == "bankrupt" || a == "mortgage" || a == "unmortgage" || a == "sell" || a == "build";
+            // NOTE: "build" is deliberately NOT debtor-ok: a debtor raises
+            // money (sell / mortgage / trade), they may not spend cash on
+            // new buildings while a debt is open (the engine refuses too).
+            let debtor_ok = a == "bankrupt" || a == "mortgage" || a == "unmortgage" || a == "sell";
             let may_act = (game.current == seat || (debtor_ok && game.phase == Phase::Debt && game.debt.as_ref().map(|d| d.p == seat).unwrap_or(false)))
                 && pl.kind == Kind::Human
                 && (pl.alive || (a == "end" && game.phase == Phase::Roll && game.awaiting_end));

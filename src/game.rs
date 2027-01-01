@@ -440,6 +440,9 @@ impl Game {
     }
 
     pub fn can_build(&self, p: usize, space: usize) -> bool {
+        // no building while a debt is open: raising the money comes first
+        // (build_house and the server refuse it too - grey the button out)
+        if self.phase == Phase::Debt { return false; }
         let t = &BOARD[space];
         if t.kind != TileKind::Property { return false; }
         if self.owner[space] != Some(p) { return false; }
@@ -477,6 +480,11 @@ impl Game {
     }
 
     pub fn build_house(&mut self, p: usize, space: usize) -> bool {
+        // no building while a debt is open: raising the money comes first,
+        // and a debtor must not be able to convert cash they owe into
+        // buildings (the server also refuses "build" from a non-current
+        // debtor - belt and braces)
+        if self.phase == Phase::Debt { return false; }
         let cost = BOARD[space].house_cost;
         if !self.rules.unlimited_housing {
             let h = self.houses[space];
@@ -763,44 +771,23 @@ impl Game {
         }
     }
 
-    /// Settle a payment. Returns true when `p` is OUT for good:
-    ///  - the debt was affordable (houses auto-liquidated at half price, as
-    ///    the old automatic behaviour did), or
-    ///  - the player declared bankruptcy (`declare_bankruptcy`).
+    /// Settle a payment. Returns true when `p` is OUT for good: the debt
+    /// outruns every asset AND there is no trade partner left, so
+    /// bankruptcy is certain (`bankrupt_out`).
     ///
-    /// When the debt CANNOT be settled and the player still has some capital
-    /// left (properties, mortgage value), this opens `Phase::Debt` instead of
-    /// killing them outright: official rules give a debtor every chance to
-    /// raise money - mortgage, trade, sell buildings - and only forces
-    /// bankruptcy when raising is impossible. The debt must be resolved
-    /// before play continues.
+    /// When the cash on hand cannot cover the debt but the player still has
+    /// capital (buildings, unmortgaged deeds) or trade partners, this opens
+    /// `Phase::Debt`: the debtor raises the money THEMSELVES - mortgage,
+    /// trade, sell buildings through their own menus (an AI seat's decisions
+    /// are made by the AI policy in `ai_next_action`).
+    ///
+    /// The engine NEVER sells, mortgages, trades or builds on a player's
+    /// behalf. That automatic liquidation was the source of the
+    /// "my hotel turned into 4 houses overnight" and "my deed got sold
+    /// without my consent" reports: a hotel is the biggest stack, so it was
+    /// the first thing auto-sold - silently dropping it to 4 houses.
     pub fn pay(&mut self, p: usize, to: Option<usize>, amount: u32, why: &str) -> bool {
         if amount == 0 { return false; }
-        // Short on cash: liquidate buildings automatically (highest stack
-        // first, half price) before a debt even opens. sell_house carries
-        // the rule checks (even-build, and the bank house supply when a
-        // hotel comes down - the old inline loop created houses out of
-        // thin air); a stack the bank cannot take back is skipped, not
-        // retried forever. Announce it: the sales used to appear in the
-        // log BEFORE the reason, reading as a glitch.
-        if self.players[p].cash < amount
-            && (0..40).any(|i| self.owner[i] == Some(p) && self.houses[i] > 0)
-        {
-            self.log(format!("{} IS SHORT ${} ({}) - SELLS BUILDINGS TO RAISE CASH",
-                self.players[p].name, amount - self.players[p].cash, why));
-        }
-        while self.players[p].cash < amount {
-            let mut order: Vec<(u8, usize)> = (0..40)
-                .filter(|&i| self.owner[i] == Some(p) && self.houses[i] > 0 && self.can_sell(p, i))
-                .map(|i| (self.houses[i], i))
-                .collect();
-            order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            let mut sold = false;
-            for &(_, i) in &order {
-                if self.sell_house(p, i) { sold = true; break; }
-            }
-            if !sold { break; }
-        }
         if self.players[p].cash >= amount {
             // pay now; the Debt bookkeeping (phase, awaiting_end) happens
             // inside settle_debt when a debt is actually open
@@ -808,9 +795,8 @@ impl Game {
             self.settle_debt(p);
             return false;
         }
-        // short on cash: is ANY way out left? Buildings (the automatic
-        // liquidation may have been blocked by the even-build rule),
-        // mortgages and other players' property are tradeable capital.
+        // short on cash: is ANY way out left? Buildings, mortgages and
+        // other players' property are tradeable capital.
         let mut can_raise = (0..40).any(|i| self.owner[i] == Some(p) && self.houses[i] > 0);
         if !can_raise {
             for i in 0..40 {
@@ -846,7 +832,7 @@ impl Game {
             // official rules: the debtor raises the money themselves
             self.debt = Some(Debt { p, amount, to, why: why.to_string() });
             self.phase = Phase::Debt;
-            self.log(format!("{} OWES ${} ({}) - RAISE THE MONEY: MORTGAGE [M] OR TRADE [T], OR DECLARE BANKRUPTCY",
+            self.log(format!("{} OWES ${} ({}) - RAISE THE MONEY: SELL [B] / MORTGAGE [M] / TRADE [T], OR DECLARE BANKRUPTCY",
                 self.players[p].name, amount, why));
             false
         } else {
@@ -1650,13 +1636,17 @@ impl Game {
                     }
                 }
                 // still short: try to trade a property for cash with a player
-                // who can pay (only unmortgaged, no buildings)
+                // who can pay (only unmortgaged, no buildings). NEVER a human:
+                // the engine may not move a human's cash or property without
+                // consent - a forced "your deed was sold to you for $X" trade
+                // is exactly the automatic-trading bug. AI-to-AI is the bot
+                // policy's own business and stays allowed.
                 if self.players[p].cash < d.amount {
                     let props = self.player_props(p);
                     for &s in &props {
                         if self.mortgaged[s] || self.houses[s] > 0 { continue; }
                         for o in 0..self.players.len() {
-                            if o == p || !self.players[o].alive { continue; }
+                            if o == p || !self.players[o].alive || !self.players[o].is_ai() { continue; }
                             if self.players[o].cash < d.amount.saturating_sub(self.players[p].cash) { continue; }
                             if self.ai_trade_accepts(o, p, &[s], &[], 0, d.amount - self.players[p].cash, 0, 0) {
                                 self.exec_trade(p, o, &[s], &[], 0, d.amount - self.players[p].cash, 0, 0);

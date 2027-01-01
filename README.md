@@ -15,19 +15,17 @@ glow in the owner's or token's colour as play moves around the board.
 
 No Rust toolchain, no build step. Download, `chmod +x <file>`, run:
 
-* **[monopoly3d-x86_64-linux-v0.9.1](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.9.1/monopoly3d-x86_64-linux-v0.9.1)** (~11 MB) —
+* **[monopoly3d-x86_64-linux-v0.9.2](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.9.2/monopoly3d-x86_64-linux-v0.9.2)** (~11 MB) —
   the game client for x86-64 Linux (Intel or AMD). Solo vs the computer,
   hotseat, or join any server.
-* **[monopoly3d-server-x86_64-linux-v0.9.1](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.9.1/monopoly3d-server-x86_64-linux-v0.9.1)** (~15 MB) —
+* **[monopoly3d-server-x86_64-linux-v0.9.2](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.9.2/monopoly3d-server-x86_64-linux-v0.9.2)** (~15 MB) —
   the dedicated server for x86-64 Linux. Hosts online games **and serves
   the whole browser client**: players just open
   `http://your-machine:7777/` — zero install for them.
-* **[monopoly3d-server-aarch64-linux-v0.8.9](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.8.9/monopoly3d-server-aarch64-linux-v0.8.9)** (~14 MB) —
+* **[monopoly3d-server-aarch64-linux-v0.9.2](https://github.com/ThePlanetRepairman/monopoly3d/releases/download/v0.9.2/monopoly3d-server-aarch64-linux-v0.9.2)** (~15 MB) —
   the same server for ARM64 Linux (Raspberry Pi 4/5 with 64-bit OS, ARM
-  cloud instances, ...). *Still on v0.8.9: the v0.9.x changes are client-side
-  + server logic with no ARM-specific breakage, but no v0.9.1 aarch64 binary
-  has been built yet — build it on the ARM machine and attach it to the
-  v0.9.1 release.*
+  cloud instances, ...). Built in an arm64 container with the browser
+  client embedded — same binary as the x86-64 server, just ARM.
 
 Self-contained by design: the client embeds all four language board prints
 (zlib-compressed at compile time, ~1.2 MB each) plus the title-deed card art

@@ -1689,8 +1689,8 @@ pub fn draw_game_ui(fb: &mut [u32], w: usize, h: usize, g: &Game, prompt: &str,
             let owed = format!("{} OWES {}{}  ({})", g.players[d.p].name, g.language.cur(), d.amount, d.why);
             let tw = owed.len() as i64 * 6;
             text_shadow(fb, w, h, bx + (bw2 - tw) / 2, by + 8, &owed, 1, rgb(255, 235, 225));
-            let hint = if is_me { "RAISE THE MONEY: [M] MORTGAGE  [T] TRADE  -  OR DECLARE BANKRUPTCY" }
-                       else { "RAISING THE MONEY - MORTGAGE / TRADE / SELL BUILDINGS" };
+            let hint = if is_me { "RAISE THE MONEY: [B] SELL  [M] MORTGAGE  [T] TRADE  -  OR DECLARE BANKRUPTCY" }
+                       else { "RAISING THE MONEY - SELL / MORTGAGE / TRADE" };
             let tw2 = hint.len() as i64 * 6;
             text_shadow(fb, w, h, bx + (bw2 - tw2) / 2, by + 26, hint, 1, rgb(255, 200, 185));
             // short on cash? say how much could still be raised
