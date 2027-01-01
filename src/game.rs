@@ -411,7 +411,6 @@ impl Game {
     }
 
     pub fn cur(&self) -> &Player { &self.players[self.current] }
-    pub fn cur_mut(&mut self) -> &mut Player { &mut self.players[self.current] }
     pub fn log(&mut self, s: impl Into<String>) { self.log.push(s.into()); }
 
     pub fn player_props(&self, p: usize) -> Vec<usize> {
@@ -475,19 +474,6 @@ impl Game {
             if hi - lo > 1 { return false; }
         }
         true
-    }
-
-    pub fn buildable_groups(&self, p: usize) -> Vec<(Group, usize)> {
-        let mut out = Vec::new();
-        for &g in Group::all().iter() {
-            for i in 0..40 {
-                if BOARD[i].group == Some(g) && self.can_build(p, i) {
-                    out.push((g, i));
-                    break;
-                }
-            }
-        }
-        out
     }
 
     pub fn build_house(&mut self, p: usize, space: usize) -> bool {
@@ -1828,8 +1814,3 @@ pub const AUCTION_STEP: u32 = 10;
 pub const HOUSE_SUPPLY: u32 = 32;
 pub const HOTEL_SUPPLY: u32 = 12;
 
-/// Tile data is language-independent (amounts stay the same in every
-/// language; only the board print and currency symbol differ).
-pub fn get_board(_lang: Language) -> &'static [Tile; 40] {
-    &BOARD
-}

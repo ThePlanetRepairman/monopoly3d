@@ -150,7 +150,7 @@ export function start(canvas) {
 }
 
 function __wbg_adapter_22(arg0, arg1, arg2) {
-    wasm.closure47_externref_shim(arg0, arg1, arg2);
+    wasm.closure48_externref_shim(arg0, arg1, arg2);
 }
 
 function __wbg_adapter_29(arg0, arg1) {
@@ -430,31 +430,31 @@ function __wbg_get_imports() {
         return ret;
     };
     imports.wbg.__wbindgen_closure_wrapper110 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 48, __wbg_adapter_22);
+        const ret = makeMutClosure(arg0, arg1, 49, __wbg_adapter_22);
         return ret;
     };
     imports.wbg.__wbindgen_closure_wrapper112 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 48, __wbg_adapter_22);
+        const ret = makeMutClosure(arg0, arg1, 49, __wbg_adapter_22);
         return ret;
     };
     imports.wbg.__wbindgen_closure_wrapper116 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 48, __wbg_adapter_22);
+        const ret = makeMutClosure(arg0, arg1, 49, __wbg_adapter_22);
         return ret;
     };
     imports.wbg.__wbindgen_closure_wrapper118 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 48, __wbg_adapter_29);
+        const ret = makeMutClosure(arg0, arg1, 49, __wbg_adapter_29);
         return ret;
     };
     imports.wbg.__wbindgen_closure_wrapper924 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 48, __wbg_adapter_22);
+        const ret = makeMutClosure(arg0, arg1, 49, __wbg_adapter_22);
         return ret;
     };
     imports.wbg.__wbindgen_closure_wrapper925 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 48, __wbg_adapter_22);
+        const ret = makeMutClosure(arg0, arg1, 49, __wbg_adapter_22);
         return ret;
     };
     imports.wbg.__wbindgen_closure_wrapper926 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 48, __wbg_adapter_22);
+        const ret = makeMutClosure(arg0, arg1, 49, __wbg_adapter_22);
         return ret;
     };
     imports.wbg.__wbindgen_init_externref_table = function() {

@@ -270,19 +270,3 @@ fn blend(dst: u32, src: u32, t: f32) -> u32 {
     0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
-/// Soft drop shadow behind a (optionally rotated) card: the card's
-/// silhouette in black, blitted at increasing blur radius and low alpha,
-/// so fan cards read as separate pieces on the panel.
-pub fn blit_shadow(fb: &mut [u32], w: usize, h: usize, x: i64, y: i64,
-                   img: &[u32], iw: u16, ih: u16, angle: f32) {
-    for k in (2..=5).rev() {
-        // expand the box by k px (edge pixels stretched outward) so the
-        // silhouette is fatter than the card, then blit it very transparent
-        let bw = iw as i32 + 2 * k;
-        let bh = ih as i32 + 2 * k;
-        let buf = vec![0xFF00_0000u32; (bw * bh) as usize];
-        blit(fb, w, h, x - k as i64, y - k as i64 + 2, &buf, bw as u16, bh as u16,
-             angle, 0.13);
-    }
-    let _ = img; // silhouette only: the card's shape is all we need
-}

@@ -15,3 +15,4 @@ monopoly3d-server.conf
 monopoly3d-dir-cache.txt
 # machine-specific build remaps (contain home/disk paths - never commit)
 build_release.local.sh
+*.ppm

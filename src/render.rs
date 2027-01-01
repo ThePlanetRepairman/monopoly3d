@@ -138,12 +138,6 @@ impl Scene {
 
     pub fn clear(&mut self) { self.tris.clear(); self.tex_tris.clear(); }
 
-    pub fn tex_quad(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3],
-                     uv: [[f32; 2]; 4], tex: usize, normal: [f32; 3]) {
-        self.tex_tris.push(TexTri { v: [a, b, c], uv: [uv[0], uv[1], uv[2]], tex, normal });
-        self.tex_tris.push(TexTri { v: [a, c, d], uv: [uv[0], uv[2], uv[3]], tex, normal });
-    }
-
     fn push(&mut self, v: [[f32; 3]; 3], color: Rgb, normal: [f32; 3]) {
         self.tris.push(Tri { v, color, normal, em: 0.0 });
     }
