@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "monopoly3d"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "flate2",
  "futures-util",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "monopoly3d-web"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "js-sys",
  "monopoly3d",
