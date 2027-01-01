@@ -3,7 +3,7 @@
 use monopoly3d_lib::{boardtex, game, png, protocol, render, scene, ui};
 
 use game::{Auction, FreeParkingRule, Game, Kind, Language, Phase, Rules};
-use minifb::{Key, KeyRepeat, MouseMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use render::{Camera, Scene};
 use ui::IHit;
 use protocol::GameInfo;
@@ -512,6 +512,7 @@ fn main() {
                 .map(|(x, y)| (x as i64, y as i64))
                 .filter(|(x, y)| *x >= 0 && *y >= 0 && (*x as usize) < W && (*y as usize) < H),
             clicked: window.was_left_clicked(),
+            mouse_down: window.get_mouse_down(MouseButton::Left),
             paste: if (window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl))
                     && window.is_key_pressed(Key::V, KeyRepeat::No) { clipboard_read() } else { None },
         };

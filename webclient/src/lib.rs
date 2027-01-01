@@ -36,6 +36,7 @@ struct Shell {
     pressed: Vec<Key>,
     held: Vec<Key>,
     clicked: bool,
+    mouse_down: bool,
     paste: Option<String>,
     mouse: Option<(i64, i64)>,
     last_ms: f64,
@@ -221,12 +222,23 @@ fn on_mousemove(ev: &MouseEvent) {
 fn on_mousedown(ev: &MouseEvent) {
     if ev.button() == 0 {
         fb_pos(ev);
-        with_shell(|s| s.clicked = true);
+        with_shell(|s| {
+            s.clicked = true;
+            s.mouse_down = true;
+        });
     }
 }
 
+fn on_mouseup(_ev: &MouseEvent) {
+    with_shell(|s| s.mouse_down = false);
+}
+
 fn on_mouseleave(_ev: &MouseEvent) {
-    with_shell(|s| s.mouse = None);
+    // losing the pointer ends any board drag too
+    with_shell(|s| {
+        s.mouse = None;
+        s.mouse_down = false;
+    });
 }
 
 fn on_paste(ev: &ClipboardEvent) {
@@ -259,6 +271,7 @@ fn tick() {
             pressed: std::mem::take(&mut s.pressed),
             held: s.held.clone(),
             clicked: std::mem::replace(&mut s.clicked, false),
+            mouse_down: s.mouse_down,
             paste: s.paste.take(),
             mouse: s.mouse,
         };
@@ -337,6 +350,7 @@ pub fn start(canvas: HtmlCanvasElement) -> Result<(), JsValue> {
             pressed: Vec::new(),
             held: Vec::new(),
             clicked: false,
+            mouse_down: false,
             paste: None,
             mouse: None,
             last_ms: 0.0,
@@ -370,12 +384,18 @@ pub fn start(canvas: HtmlCanvasElement) -> Result<(), JsValue> {
         held.expect("shell initialised above")
     };
     let cv_target = as_target(&canvas_el)?;
-    let kinds: [(&str, u8); 3] = [("mousemove", 0), ("mousedown", 1), ("mouseleave", 2)];
+    let kinds: [(&str, u8); 4] = [
+        ("mousemove", 0),
+        ("mousedown", 1),
+        ("mouseleave", 2),
+        ("mouseup", 3),
+    ];
     for (kind, which) in kinds {
         let cb = Closure::wrap(Box::new(move |ev: MouseEvent| match which {
             0 => on_mousemove(&ev),
             1 => on_mousedown(&ev),
-            _ => on_mouseleave(&ev),
+            2 => on_mouseleave(&ev),
+            _ => on_mouseup(&ev),
         }) as Box<dyn FnMut(MouseEvent)>);
         let v = cb.into_js_value();
         with_shell(|s| s.cbs.push(v.clone()));

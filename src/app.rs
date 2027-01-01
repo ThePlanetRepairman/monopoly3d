@@ -287,6 +287,9 @@ pub struct App {
     pub cam_elev: f32,
     pub cam_dist: f32,
     pub cam_auto: bool,
+    /// While Some(pos): the user is dragging the board to orbit/tilt the
+    /// camera; pos is the previous frame's pointer position (delta source).
+    pub cam_drag: Option<(i64, i64)>,
     pub focus: f32,
     pub last_move: Option<(usize, f32, f32)>,
     pub ai_timer: f32,
@@ -939,6 +942,7 @@ pub fn net_resume_saved(app: &mut App) {
         app.cam_azim = 20.0;
         app.cam_elev = 42.0;
         app.cam_dist = 15.0;
+        app.cam_drag = None;
     }
     app.net.popup = None;
 }
@@ -967,6 +971,7 @@ pub fn net_enter_game(app: &mut App) {
         app.cam_azim = 20.0;
         app.cam_elev = 42.0;
         app.cam_dist = 15.0;
+        app.cam_drag = None;
     } else {
         app.net.status = "WAITING FOR GAME STATE...".into();
         app.net.status_err = false;
@@ -1596,6 +1601,8 @@ pub struct Input {
     pub mouse: Option<(i64, i64)>,
     /// a left click happened since the last frame
     pub clicked: bool,
+    /// the left button is held down this frame (board-drag orbiting)
+    pub mouse_down: bool,
     /// Ctrl+V payload from the platform clipboard, consumed once
     pub paste: Option<String>,
 }
@@ -1624,6 +1631,7 @@ impl App {
             cam_elev: 42.0,
             cam_dist: 15.0,
             cam_auto: true,
+            cam_drag: None,
             focus: 0.0,
             last_move: None,
             ai_timer: 1.0,
@@ -2479,6 +2487,30 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 Some((mx, my)) => ui::ig::hit(mx, my, &hctx),
                 None => IHit::None,
             };
+            // ---- board drag: press-and-hold on the bare board (no UI under
+            // the cursor) grabs the camera. Horizontal drag spins the board
+            // so it follows the mouse; vertical drag tilts: down = higher
+            // view (more top-down), up = lower view (more edge-on). The grab
+            // only starts on empty board, so UI clicks never steer the camera.
+            if inp.mouse_down {
+                match (app.cam_drag, inp.mouse) {
+                    (None, Some(p)) if matches!(ihit, IHit::None) => {
+                        app.cam_drag = Some(p);
+                    }
+                    (Some(prev), Some(p)) => {
+                        let dx = (p.0 - prev.0) as f32;
+                        let dy = (p.1 - prev.1) as f32;
+                        app.cam_azim -= dx * 0.35;
+                        app.cam_elev = (app.cam_elev + dy * 0.25).clamp(18.0, 70.0);
+                        app.cam_drag = Some(p);
+                    }
+                    // pointer left the window mid-drag: drop the grab (a
+                    // re-grab happens where the pointer comes back in)
+                    _ => app.cam_drag = None,
+                }
+            } else {
+                app.cam_drag = None;
+            }
             if mouse_clicked {
                 // a passive notice swallows the click and disappears
                 if matches!(app.net.popup,
@@ -2987,7 +3019,7 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
         // camera: slow auto-rotate (menu always; in-game unless disabled or a
         // token is walking); manual arrows in-game only (menu owns them)
         let in_game = app.game.is_some();
-        if !in_game || (app.cam_auto && !anim_active) {
+        if !in_game || (app.cam_auto && !anim_active && app.cam_drag.is_none()) {
             app.cam_azim += dt * 1.5;
         }
         if in_game {
