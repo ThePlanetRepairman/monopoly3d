@@ -66,6 +66,18 @@ pub fn auc_my_turn(app: &App) -> bool {
 /// In a network game the debtor only when it is this client's seat; in a
 /// local game a human debtor (hotseat: the keyboard resolves them). AI
 /// debtors are driven by the AI policy, never by the menus.
+/// True when the menu actor is this client: in a network game the actor
+/// must be our own seat; locally any human turn or our own debt counts.
+fn actor_is_me(app: &App) -> bool {
+    let Some(g) = app.game.as_ref() else { return false };
+    let actor = menu_actor(app);
+    if app.net.net_active {
+        actor == app.net.seat
+    } else {
+        g.phase != crate::game::Phase::GameOver && !g.cur().is_ai()
+    }
+}
+
 pub fn menu_actor(app: &App) -> usize {
     let Some(g) = app.game.as_ref() else { return 0 };
     if g.phase == Phase::Debt {
@@ -362,12 +374,15 @@ pub struct TradeState {
     pub cash_in: u32,       // cash partner adds
     pub give_jail: u32,     // Get Out of Jail Free cards you offer
     pub get_jail: u32,      // Get Out of Jail Free cards you request
+    pub give_scroll: usize, // first visible row of the "you give" column
+    pub get_scroll: usize,  // first visible row of the "you get" column
 }
 
 impl TradeState {
     pub fn fresh() -> TradeState {
         TradeState { open: false, await_resp: false, target: 0, give: Vec::new(), get: Vec::new(),
-                     cash_out: 0, cash_in: 0, give_jail: 0, get_jail: 0 }
+                     cash_out: 0, cash_in: 0, give_jail: 0, get_jail: 0,
+                     give_scroll: 0, get_scroll: 0 }
     }
 }
 
@@ -384,6 +399,8 @@ pub fn trade_reset(app: &mut App) {
     app.trade.cash_in = 0;
     app.trade.give_jail = 0;
     app.trade.get_jail = 0;
+    app.trade.give_scroll = 0;
+    app.trade.get_scroll = 0;
     if let Some(g) = app.game.as_ref() {
         let n = g.players.len();
         let base = menu_actor(app);
@@ -411,6 +428,8 @@ pub fn trade_cycle_target(app: &mut App, dir: i32) {
     app.trade.get.clear();
     app.trade.cash_out = 0;
     app.trade.cash_in = 0;
+    app.trade.give_scroll = 0;
+    app.trade.get_scroll = 0;
 }
 
 /// +/− stepper of the trade menu's Get Out of Jail Free card rows.
@@ -852,6 +871,7 @@ pub fn rules_menu_hitctx(app: &App, panel: bool) -> ui::HitCtx {
         net_popup: false, net_panel: panel, rules_menu: true, auc: false,
         roll_pill: false, roll_text: String::new(),
         deed_rects: Vec::new(), player_cards: Vec::new(), inspect_rect: None,
+        inspect_actions: false,
         np_host: app.net.host, np_started: app.net.started,
         np_active: app.net.net_active,
         np_humans: ui::lobby_humans(&app.net.lobby),
@@ -2446,6 +2466,10 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                 } else {
                     None
                 },
+                // the inspect popup's action buttons live below the card, but
+                // only when no modal menu covers the popup (menus are checked
+                // first in the hit test anyway) and the actor is this client
+                inspect_actions: app.deed_inspect.is_some() && !modal && actor_is_me(app),
                 np_host: app.net.host,
                 np_started: app.net.started,
                 np_active: app.net.net_active,
@@ -2528,6 +2552,49 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     IHit::DeedInspect => {
                         // click the popup itself to dismiss
                         app.deed_inspect = None;
+                    }
+                    IHit::InspectClose => {
+                        // the CLOSE button under the inspect popup
+                        app.deed_inspect = None;
+                    }
+                    IHit::InspectMortgage => {
+                        // on-the-fly mortgage/unmortgage straight from the
+                        // inspect popup: acts on the shown deed, no menu detour
+                        if let Some(space) = app.deed_inspect {
+                            let actor = menu_actor(app);
+                            // only our own deeds can be acted on: viewing
+                            // another player's panel must not mortgage theirs
+                            let mine = app.game.as_ref()
+                                .map(|g| g.owner[space] == Some(actor)).unwrap_or(false);
+                            let unm = app.game.as_ref()
+                                .map(|g| g.mortgaged[space]).unwrap_or(false);
+                            if !mine {
+                                if let Some(g) = app.game.as_mut() {
+                                    g.log("NOT YOUR DEED - NOTHING TO MORTGAGE".to_string());
+                                }
+                                app.deed_inspect = None;
+                            } else if app.net.net_active {
+                                // the server validates and applies the action
+                                net_send(app, NetCmd::Act {
+                                    a: if unm { "unmortgage" } else { "mortgage" }.into(),
+                                    space: Some(space),
+                                });
+                            } else if let Some(g) = app.game.as_mut() {
+                                let ok = if unm {
+                                    g.unmortgage_property(actor, space)
+                                } else {
+                                    g.mortgage_property(actor, space)
+                                };
+                                if !ok {
+                                    g.log(if unm {
+                                        "CANNOT UNMORTGAGE (NOT ENOUGH CASH)".to_string()
+                                    } else {
+                                        "CANNOT MORTGAGE (BUILDINGS BUILT)".to_string()
+                                    });
+                                }
+                            }
+                            app.deed_inspect = None;
+                        }
                     }
                     IHit::EndTurn => {
                         let my = {
@@ -2689,11 +2756,31 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         _ => app.quit = true,
                     },
                     // ---- trade menu clicks ----
+                    IHit::TradeScroll(col, dir) => {
+                        // clamp the new offset into the list; a click on a
+                        // column that does not overflow stays put
+                        let (len, cur) = {
+                            let g = app.game.as_ref().unwrap();
+                            let t = app.trade.target.min(g.players.len() - 1);
+                            if col == 0 {
+                                (g.player_props(menu_actor(app)).len(), app.trade.give_scroll)
+                            } else {
+                                (g.player_props(t).len(), app.trade.get_scroll)
+                            }
+                        };
+                        let max = len.saturating_sub(ui::ig::TRADE_MAX_ROWS);
+                        let nv = if dir < 0 { cur.saturating_sub(1) } else { (cur + 1).min(max) };
+                        if col == 0 { app.trade.give_scroll = nv; } else { app.trade.get_scroll = nv; }
+                    }
                     IHit::TradeChip(false, i) => {
                         let s = {
                             let g = app.game.as_ref().unwrap();
                             let p = g.player_props(menu_actor(app));
-                            p.get(i).copied()
+                            // visible row i -> absolute index via the scroll,
+                            // clamped exactly like the drawn window
+                            let start = app.trade.give_scroll
+                                .min(p.len().saturating_sub(ui::ig::TRADE_MAX_ROWS));
+                            p.get(start + i).copied()
                         };
                         if let Some(s) = s {
                             if let Some(pos) = app.trade.give.iter().position(|&v| v == s) {
@@ -2708,7 +2795,9 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                             let g = app.game.as_ref().unwrap();
                             let t = app.trade.target.min(g.players.len() - 1);
                             let p = g.player_props(t);
-                            p.get(i).copied()
+                            let start = app.trade.get_scroll
+                                .min(p.len().saturating_sub(ui::ig::TRADE_MAX_ROWS));
+                            p.get(start + i).copied()
                         };
                         if let Some(s) = s {
                             if let Some(pos) = app.trade.get.iter().position(|&v| v == s) {
@@ -3062,6 +3151,9 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                     } else {
                         None
                     },
+                    // see the click-handler site: buttons only with no modal
+                    // menu up and the actor is this client
+                    inspect_actions: app.deed_inspect.is_some() && !modal && actor_is_me(app),
                     np_host: app.net.host,
                     np_started: app.net.started,
                     np_active: app.net.net_active,
@@ -3104,9 +3196,11 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         ui::draw_deed_popup(fb, W, H, g, space);
                     }
                 }
-                // left-side inspect popup: shown when a deed card is clicked
+                // left-side inspect popup: shown when a deed card is clicked;
+                // with the MORTGAGE/CLOSE buttons when the viewer may act
                 if let Some(space) = app.deed_inspect {
-                    ui::draw_deed_popup_at(fb, W, H, g, space, ui::deed_inspect_rect(W, H), true);
+                    let act = hctx.inspect_actions;
+                    ui::draw_deed_popup_at(fb, W, H, g, space, ui::deed_inspect_rect(W, H), act, ihit);
                 }
                 ui::draw_options_pill(fb, W, H, app.opt_open, ihit);
                 if app.opt_open {
@@ -3150,6 +3244,8 @@ pub fn frame(app: &mut App, dt: f32, inp: &mut Input, fb: &mut [u32], zbuf: &mut
                         their_color: g.players[tgt].color,
                         await_resp: app.trade.await_resp,
                         cur: g.language.cur(),
+                        give_scroll: app.trade.give_scroll,
+                        get_scroll: app.trade.get_scroll,
                     }, ihit, app.time);
                 }
                 if app.net.screen == NetScreen::Panel {

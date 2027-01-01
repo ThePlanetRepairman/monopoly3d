@@ -64,6 +64,15 @@ fn main() {
     // overlay the in-game UI so the deed panel can be checked offline too
     monopoly3d_lib::ui::draw_game_ui(&mut fb, w, h, &g, "YOUR TURN", true,
         monopoly3d_lib::ui::IHit::None, 1.0, false, false, false, None, false);
+    // MONO_SHOT=inspect also draws the left-side deed inspect popup with its
+    // MORTGAGE/CLOSE buttons (space from MONO_INSPECT, default 1 = Mediterranean)
+    if std::env::var("MONO_SHOT").as_deref() == Ok("inspect") {
+        let space: usize = std::env::var("MONO_INSPECT").ok()
+            .and_then(|s| s.parse().ok()).unwrap_or(1);
+        monopoly3d_lib::ui::draw_deed_popup_at(&mut fb, w, h, &g, space,
+            monopoly3d_lib::ui::deed_inspect_rect(w, h), true,
+            monopoly3d_lib::ui::IHit::None);
+    }
 
     let mut buf = Vec::with_capacity(w * h * 3 + 64);
     buf.extend_from_slice(format!("P6\n{} {}\n255\n", w, h).as_bytes());

@@ -235,6 +235,7 @@ pub enum IHit {
     TradeChip(bool, usize), // trade menu: toggle prop (col, row index)
     TradeCash(usize, i32), // trade menu: (0=out,1=in, -1/+/step)
     TradeJail(usize, i32), // trade menu: (0=give,1=get) jail-card stepper
+    TradeScroll(usize, i32), // trade menu: scroll a property column (0=give,1=get; -1 up, +1 down)
     TradeTgt(i32),     // trade menu: cycle partner
     TradePropose,      // trade menu: PROPOSE
     EndTurn,           // END TURN button (after the move resolved)
@@ -255,7 +256,11 @@ pub enum IHit {
     Roll,               // the top prompt pill clicked while it says "roll the dice"
     DeedCard(usize),    // deeds panel: a deed card clicked -> inspect that space
     PlayerCard(usize),  // right panel: a player card clicked -> view their deeds
-    DeedInspect,        // the left inspect popup clicked -> dismiss it
+    DeedInspect,        // the left inspect popup card itself clicked -> dismiss it
+    InspectMortgage,    // inspect popup: the toggle button under the card
+                        // (mortgages an unmortgaged deed, unmortgages a
+                        // mortgaged one - the app picks by game state)
+    InspectClose,       // inspect popup: CLOSE button under the card
 }
 
 /// Everything the in-game hit test needs to know about visible UI.
@@ -299,6 +304,10 @@ pub struct HitCtx {
     pub player_cards: Vec<(i64, i64, i64, i64)>,
     /// Rect of the left-side deed inspect popup while it is showing.
     pub inspect_rect: Option<(i64, i64, i64, i64)>,
+    /// True while the inspect popup may show its action buttons: it is
+    /// showing, the viewer is on their own turn, and no modal menu is open
+    /// on top of the popup.
+    pub inspect_actions: bool,
 }
 
 pub mod ig {
@@ -384,11 +393,16 @@ pub mod ig {
 
     // ---- trade menu layout (all rects derive from the card) ----
     pub const TRADE_MAX_ROWS: usize = 12;
+    /// Extra band under the property rows holding the scroll controls,
+    /// present only when at least one column overflows TRADE_MAX_ROWS.
+    pub fn trade_extra(rows: usize) -> i64 {
+        if rows > TRADE_MAX_ROWS { 26 } else { 0 }
+    }
     pub fn trade_card(w: usize, h: usize, rows: usize) -> (i64, i64, i64, i64) {
         let vis = rows.min(TRADE_MAX_ROWS);
         let cw = 680;
         // +30 vs the old height: room for the jail-card stepper row
-        let ch = 266 + vis as i64 * 26;
+        let ch = 266 + vis as i64 * 26 + trade_extra(rows);
         ((w as i64 - 340) / 2 - cw / 2, (h as i64 - ch) / 2 - 10, cw, ch)
     }
     /// partner-cycle arrows flanking the subtitle line
@@ -406,7 +420,7 @@ pub mod ig {
     /// plus true = "+" button
     pub fn trade_cash_btn(w: usize, h: usize, rows: usize, side: usize, plus: bool) -> (i64, i64, i64, i64) {
         let (x, y, _, _) = trade_card(w, h, rows);
-        let cy = y + 100 + rows.min(TRADE_MAX_ROWS) as i64 * 26 + 10;
+        let cy = y + 100 + rows.min(TRADE_MAX_ROWS) as i64 * 26 + 10 + trade_extra(rows);
         let cx = if side == 0 { x + 236 } else { x + 568 };
         let bx = if plus { cx + 36 } else { cx };
         (bx, cy, 32, 24)
@@ -415,7 +429,7 @@ pub mod ig {
     /// side 0 = cards you give, side 1 = cards you request
     pub fn trade_jail_btn(w: usize, h: usize, rows: usize, side: usize, plus: bool) -> (i64, i64, i64, i64) {
         let (x, y, _, _) = trade_card(w, h, rows);
-        let jy = y + 100 + rows.min(TRADE_MAX_ROWS) as i64 * 26 + 40;
+        let jy = y + 100 + rows.min(TRADE_MAX_ROWS) as i64 * 26 + 40 + trade_extra(rows);
         let cx = if side == 0 { x + 236 } else { x + 568 };
         let bx = if plus { cx + 36 } else { cx };
         (bx, jy, 32, 24)
@@ -423,8 +437,17 @@ pub mod ig {
     /// main buttons: setup = PROPOSE / CANCEL; await = ACCEPT / REJECT
     pub fn trade_btn(w: usize, h: usize, rows: usize, which: usize) -> (i64, i64, i64, i64) {
         let (x, y, rw, _) = trade_card(w, h, rows);
-        let by = y + 100 + rows.min(TRADE_MAX_ROWS) as i64 * 26 + 78;
+        let by = y + 100 + rows.min(TRADE_MAX_ROWS) as i64 * 26 + 78 + trade_extra(rows);
         if which == 0 { (x + rw / 2 - 226, by, 210, 44) } else { (x + rw / 2 + 16, by, 180, 44) }
+    }
+    /// per-column scroll buttons in the band below the property rows;
+    /// which 0 = up arrow, 1 = down arrow. Clicks on a column that does
+    /// not overflow are harmless no-ops (the handler clamps).
+    pub fn trade_scrollbtn(w: usize, h: usize, rows: usize, col: usize, which: usize) -> (i64, i64, i64, i64) {
+        let (x, y, _, _) = trade_card(w, h, rows);
+        let sy = y + 100 + TRADE_MAX_ROWS as i64 * 26 + 2;
+        let bx = if col == 0 { x + 240 } else { x + 572 };
+        if which == 0 { (bx, sy, 32, 22) } else { (bx + 36, sy, 32, 22) }
     }
 
     pub const MORT_MAX_ROWS: usize = 20;
@@ -530,9 +553,30 @@ pub mod ig {
             if inr(mx, my, x, y, rw, rh) { return IHit::Pass; }
             // the buy popup may host a modal menu on top of it (raise cash:
             // mortgage/build/trade while the FOR SALE card is open) - then
-            // clicks fall through to that menu instead of being swallowed;
-            // with no menu open the popup stays modal and blocks the board
-            if !ctx.bld && !ctx.mort && !ctx.trade { return IHit::None; }
+            // clicks fall through to that menu instead of being swallowed.
+            // With no menu open the popup stays modal FOR THE BOARD, but the
+            // deeds panel must remain clickable: short on cash? click a deed
+            // -> inspect popup -> MORTGAGE on the fly (the [M]-menu flow the
+            // old "... AND n MORE"/raise-money hint promised). The panel sits
+            // above/beside the docked card, so these rects never conflict.
+            if !ctx.bld && !ctx.mort && !ctx.trade {
+                if let Some((x, y, rw, rh)) = ctx.inspect_rect {
+                    if ctx.inspect_actions {
+                        let (mx0, my0, mw0, mh0) = deed_inspect_mortgage_btn(x, y, rw, rh);
+                        if inr(mx, my, mx0, my0, mw0, mh0) { return IHit::InspectMortgage; }
+                        let (cx0, cy0, cw0, ch0) = deed_inspect_close_btn(x, y, rw, rh);
+                        if inr(mx, my, cx0, cy0, cw0, ch0) { return IHit::InspectClose; }
+                    }
+                    if inr(mx, my, x, y, rw, rh) { return IHit::DeedInspect; }
+                }
+                for &(x, y, rw, rh, space) in ctx.deed_rects.iter() {
+                    if inr(mx, my, x, y, rw, rh) { return IHit::DeedCard(space); }
+                }
+                for (i, &(x, y, rw, rh)) in ctx.player_cards.iter().enumerate() {
+                    if inr(mx, my, x, y, rw, rh) { return IHit::PlayerCard(i); }
+                }
+                return IHit::None;
+            }
         }
         if ctx.auc {
             // auction panel docks in the same slot as the FOR SALE card;
@@ -590,6 +634,17 @@ pub mod ig {
                 if inr(mx, my, x, y, rw, rh) { return IHit::TradeReject; }
                 return IHit::None;
             }
+            // scroll arrows first (they sit in the band below the rows and
+            // are only drawn when a column overflows; a click on the other
+            // column's invisible button clamps to a no-op in the handler)
+            if rows > TRADE_MAX_ROWS {
+                for col in 0..2 {
+                    for which in 0..2 {
+                        let (x, y, rw, rh) = trade_scrollbtn(ctx.w, ctx.h, rows, col, which);
+                        if inr(mx, my, x, y, rw, rh) { return IHit::TradeScroll(col, if which == 0 { -1 } else { 1 }); }
+                    }
+                }
+            }
             for i in 0..rows.min(TRADE_MAX_ROWS) {
                 let (x, y, rw, rh) = trade_row(ctx.w, ctx.h, rows, 0, i);
                 if inr(mx, my, x, y, rw, rh) { return IHit::TradeChip(false, i); }
@@ -620,6 +675,13 @@ pub mod ig {
         // after every modal menu so a click can never fall through an open
         // menu onto the panel underneath
         if let Some((x, y, rw, rh)) = ctx.inspect_rect {
+            // the card itself dismisses; the two buttons sit below it
+            if ctx.inspect_actions {
+                let (mx0, my0, mw0, mh0) = deed_inspect_mortgage_btn(x, y, rw, rh);
+                if inr(mx, my, mx0, my0, mw0, mh0) { return IHit::InspectMortgage; }
+                let (cx0, cy0, cw0, ch0) = deed_inspect_close_btn(x, y, rw, rh);
+                if inr(mx, my, cx0, cy0, cw0, ch0) { return IHit::InspectClose; }
+            }
             if inr(mx, my, x, y, rw, rh) { return IHit::DeedInspect; }
         }
         for &(x, y, rw, rh, space) in ctx.deed_rects.iter() {
@@ -1100,9 +1162,23 @@ pub fn player_card_rects(g: &Game, grid_owner: usize, w: usize, h: usize) -> Vec
     }).collect()
 }
 
-/// Rect of the big left-side deed inspect popup.
+/// Rect of the big left-side deed inspect popup. The card keeps its 2:3
+/// proportion (320x480) but shrinks on short windows so the MORTGAGE/CLOSE
+/// buttons below it (52px) always stay on screen.
 pub fn deed_inspect_rect(_w: usize, h: usize) -> (i64, i64, i64, i64) {
-    (20, ((h as i64) - 480) / 2, 320, 480)
+    let chh = 480i64.min((h as i64) - 20 - 62); // room for buttons + margins
+    let chh = chh.max(240);
+    let cw = chh * 2 / 3;
+    (20, ((h as i64) - chh) / 2, cw, chh)
+}
+
+/// The MORTGAGE button under the inspect popup card (left half).
+pub fn deed_inspect_mortgage_btn(x: i64, y: i64, cw: i64, _ch: i64) -> (i64, i64, i64, i64) {
+    (x + 8, y + _ch + 10, (cw - 24) / 2, 42)
+}
+/// The CLOSE button under the inspect popup card (right half).
+pub fn deed_inspect_close_btn(x: i64, y: i64, cw: i64, ch: i64) -> (i64, i64, i64, i64) {
+    (x + 16 + (cw - 24) / 2, y + ch + 10, (cw - 24) / 2, 42)
 }
 
 /// The deeds panel of one player, right below their player card:
@@ -1272,10 +1348,11 @@ pub fn draw_deed_grid(fb: &mut [u32], w: usize, h: usize, g: &Game,
 /// The big readable title deed at an explicit rect: the recreated classic
 /// card image (gen_deeds.py, in the current game language) is shown; a red
 /// MORTGAGED stamp is added on top when the property is mortgaged. With
-/// `hint` a small "click to close" line is drawn below - used for the
-/// left-side inspect popup opened by clicking a deed in the panel.
+/// `hint` the MORTGAGE/UNMORTGAGE + CLOSE buttons are drawn below the
+/// card - used for the left-side inspect popup opened by clicking a deed
+/// in the panel (viewer's own turn). `ihit` drives the button hover tint.
 pub fn draw_deed_popup_at(fb: &mut [u32], w: usize, h: usize, g: &Game,
-                          space: usize, rect: (i64, i64, i64, i64), hint: bool) {
+                          space: usize, rect: (i64, i64, i64, i64), hint: bool, ihit: IHit) {
     let (x, y, cw, chh) = rect;
     // soft drop shadow: offset downwards so it never spills above the card,
     // square corners so no black pokes out beside the card's square corners
@@ -1294,10 +1371,43 @@ pub fn draw_deed_popup_at(fb: &mut [u32], w: usize, h: usize, g: &Game,
         text_center_shadow(fb, w, h, x + cw / 2, y + chh / 2, &t.name, 2, rgb(40, 42, 50));
     }
     if g.mortgaged[space] {
-        text_center_shadow(fb, w, h, x + cw / 2, y + chh - 44, "MORTGAGED", 2, rgb(200, 60, 50));
+        // cream band behind the stamp so it reads over the card's fine print
+        fill_rect(fb, w, h, x + cw / 2 - 105, y + chh - 52, 210, 28, rgb(243, 240, 230));
+        text_center_shadow(fb, w, h, x + cw / 2, y + chh - 46, "MORTGAGED", 2, rgb(200, 60, 50));
     }
     if hint {
-        text_center_shadow(fb, w, h, x + cw / 2, y + chh + 8, "CLICK THE CARD TO CLOSE", 1, rgb(150, 165, 195));
+        // on-the-fly buttons below the card: mortgage/unmortgage + close.
+        // `hint` is only set for the panel inspect popup on the viewer's
+        // own turn, so the mortgage button acts on that deed directly.
+        let (mx0, my0, mw0, mh0) = deed_inspect_mortgage_btn(x, y, cw, chh);
+        let (cx0, cy0, cw0, ch0) = deed_inspect_close_btn(x, y, cw, chh);
+        let (btop, bbot, bbrd, blabel) = if g.mortgaged[space] {
+            // unmortgage: costs mortgage value + 10% interest
+            let cost = (crate::game::BOARD[space].price / 2)
+                + ((crate::game::BOARD[space].price / 2) / 10);
+            // check the DEED OWNER's cash: during a debt phase the acting
+            // debtor may not be the current player
+            let holder = g.owner[space].unwrap_or(g.current);
+            let afford = g.players[holder].cash >= cost;
+            let tt = if afford { rgb(88, 150, 210) } else { rgb(70, 80, 95) };
+            (tt, rgb(35, 70, 120), rgb(190, 220, 255),
+             format!("UNMORTGAGE ({}{})", g.language.cur(), cost))
+        } else {
+            (rgb(70, 150, 95), rgb(25, 95, 55), rgb(190, 240, 205),
+             format!("MORTGAGE (+{}{})", g.language.cur(), crate::game::BOARD[space].price / 2))
+        };
+        let (btop, bbot, bbrd) = if ihit == IHit::InspectMortgage {
+            (mix(btop, rgb(255, 255, 255), 0.18), bbot, bbrd)
+        } else { (btop, bbot, bbrd) };
+        gloss_rect(fb, w, h, mx0, my0, mw0, mh0, 10, btop, bbot, bbrd);
+        let (ctop, cbot, cbrd) = if ihit == IHit::InspectClose {
+            (rgb(235, 110, 100), rgb(120, 30, 30), rgb(255, 190, 175))
+        } else {
+            (rgb(190, 75, 70), rgb(120, 30, 30), rgb(255, 190, 175))
+        };
+        gloss_rect(fb, w, h, cx0, cy0, cw0, ch0, 10, ctop, cbot, cbrd);
+        text_center_shadow(fb, w, h, mx0 + mw0 / 2, my0 + (mh0 - 14) / 2, &blabel, 1, rgb(255, 255, 255));
+        text_center_shadow(fb, w, h, cx0 + cw0 / 2, cy0 + (ch0 - 14) / 2, "CLOSE", 1, rgb(255, 255, 255));
     }
 }
 
@@ -1305,7 +1415,7 @@ pub fn draw_deed_popup_at(fb: &mut [u32], w: usize, h: usize, g: &Game,
 /// current player lands on an unowned buyable space.
 pub fn draw_deed_popup(fb: &mut [u32], w: usize, h: usize, g: &Game, space: usize) {
     draw_deed_popup_at(fb, w, h, g, space,
-        ((w as i64 - 320) / 2, (h as i64 - 480) / 2, 320, 480), false);
+        ((w as i64 - 320) / 2, (h as i64 - 480) / 2, 320, 480), false, IHit::None);
 }
 
 /// One kept "Get Out of Jail Free" card: the recreated classic card image
@@ -2063,6 +2173,8 @@ pub struct TradeView<'a> {
     pub their_color: (u8, u8, u8),
     pub await_resp: bool,
     pub cur: &'a str, // currency symbol
+    pub give_scroll: usize, // first visible row of the "you give" column
+    pub get_scroll: usize,  // first visible row of the "you get" column
 }
 
 pub fn draw_trade_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, tv: &TradeView, ihit: IHit, t: f32) {
@@ -2120,10 +2232,12 @@ pub fn draw_trade_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, tv: &TradeV
     text_shadow(fb, w, h, x + 356, y + 80, "YOU GET", 1, rgb(250, 190, 150));
 
     // ---- property rows ----
-    let draw_col = |fb: &mut [u32], col: usize, props: &[usize], sel: &[usize], owner_col: (u8,u8,u8)| {
+    let draw_col = |fb: &mut [u32], col: usize, props: &[usize], sel: &[usize], owner_col: (u8,u8,u8), scroll: usize| {
         let vis = props.len().min(ig::TRADE_MAX_ROWS);
+        // clamp the scroll so the window never runs past the end of the list
+        let start = scroll.min(props.len().saturating_sub(vis));
         for i in 0..vis {
-            let s = props[i];
+            let s = props[start + i];
             let (rx, ry, rwd, _rhd) = ig::trade_row(w, h, rows, col, i);
             let is_sel = sel.contains(&s);
             let hov = match (col, ihit) {
@@ -2141,15 +2255,41 @@ pub fn draw_trade_menu(fb: &mut [u32], w: usize, h: usize, g: &Game, tv: &TradeV
             text_shadow(fb, w, h, rx + rwd - pw - 8, ry + 7, &pr, 1, rgb(150, 200, 160));
         }
         if props.len() > ig::TRADE_MAX_ROWS {
-            text_shadow(fb, w, h, x + (if col == 0 { 24 } else { 356 }), y + 100 + ig::TRADE_MAX_ROWS as i64 * 26,
-                &format!("... AND {} MORE", props.len() - ig::TRADE_MAX_ROWS), 1, rgb(140, 152, 175));
+            // scroll band: "SHOWING a-b OF n" + up/down arrows (same pattern
+            // as the build menu; the old "... AND n MORE" text hid rows the
+            // player could never reach)
+            let from = start + 1;
+            let to = (start + vis).min(props.len());
+            text_shadow(fb, w, h, x + (if col == 0 { 24 } else { 356 }), y + 100 + ig::TRADE_MAX_ROWS as i64 * 26 + 6,
+                &format!("SHOWING {}-{} OF {}", from, to, props.len()), 1, rgb(140, 152, 175));
+            for which in 0..2 {
+                let en = if which == 0 { start > 0 } else { start + ig::TRADE_MAX_ROWS < props.len() };
+                let (bx, by, bw, bh) = ig::trade_scrollbtn(w, h, rows, col, which);
+                let hov = ihit == IHit::TradeScroll(col, if which == 0 { -1 } else { 1 });
+                let (top, bot, brd, ac) = if !en {
+                    (rgb(40, 46, 62), rgb(30, 35, 48), rgb(70, 78, 96), rgb(105, 112, 130))
+                } else if hov {
+                    (rgb(84, 104, 156), rgb(52, 68, 110), rgb(150, 175, 230), rgb(255, 255, 255))
+                } else {
+                    (rgb(58, 70, 100), rgb(38, 48, 74), rgb(100, 120, 165), rgb(215, 224, 242))
+                };
+                gloss_rect(fb, w, h, bx, by, bw, bh, 6, top, bot, brd);
+                // triangle arrow drawn from 1px rows (the bitmap font has no
+                // triangle glyphs)
+                let cx = bx + bw / 2;
+                let cy2 = by + bh / 2 - 2;
+                for i in 0..5i64 {
+                    let half = if which == 0 { i } else { 4 - i };
+                    fill_rect(fb, w, h, cx - half, cy2 - 4 + i, 2 * half + 1, 1, ac);
+                }
+            }
         }
     };
-    draw_col(fb, 0, tv.your_props, tv.give, tv.your_color);
-    draw_col(fb, 1, tv.their_props, tv.get, tv.their_color);
+    draw_col(fb, 0, tv.your_props, tv.give, tv.your_color, tv.give_scroll);
+    draw_col(fb, 1, tv.their_props, tv.get, tv.their_color, tv.get_scroll);
 
     // ---- cash controls ----
-    let cy = y + 100 + rows.min(ig::TRADE_MAX_ROWS) as i64 * 26 + 10;
+    let cy = y + 100 + rows.min(ig::TRADE_MAX_ROWS) as i64 * 26 + 10 + ig::trade_extra(rows);
     text_shadow(fb, w, h, x + 24, cy + 5, &format!("YOU ADD:  {}{}", tv.cur, tv.cash_out), 1, rgb(220, 228, 245));
     text_shadow(fb, w, h, x + 356, cy + 5, &format!("THEY ADD: {}{}", tv.cur, tv.cash_in), 1, rgb(220, 228, 245));
     for side in 0..2 {
@@ -3160,6 +3300,7 @@ mod tests {
             rules_menu: false, auc: false,
             debt_banner: false, roll_pill: false, roll_text: String::new(),
             deed_rects: vec![], player_cards: vec![], inspect_rect: None,
+            inspect_actions: false,
         }
     }
 
@@ -3180,6 +3321,30 @@ mod tests {
         let (x, y, rw, rh) = ig::mort_btn(1, 960, 540, 8);
         assert_eq!(ig::hit(x + rw / 2, y + rh / 2, &c), IHit::MortUnmort);
         // clicks off the menu are still swallowed, never passed to the board
+        assert_eq!(ig::hit(10, 530, &c), IHit::None);
+    }
+
+    /// regression: with the FOR SALE popup up and no menu open, the deeds
+    /// panel stays clickable (short on cash -> inspect a deed -> mortgage
+    /// on the fly), while board clicks remain swallowed
+    #[test]
+    fn buy_popup_keeps_deeds_panel_clickable() {
+        let mut c = ctx(true, false);
+        // a deed card in the panel answers clicks even with the popup up
+        c.deed_rects = vec![(500, 100, 60, 90, 39)];
+        assert_eq!(ig::hit(530, 145, &c), IHit::DeedCard(39));
+        // a player card too
+        c.player_cards = vec![(700, 40, 100, 50)];
+        assert_eq!(ig::hit(750, 65, &c), IHit::PlayerCard(0));
+        // and the inspect popup with its buttons
+        c.inspect_rect = Some(deed_inspect_rect(c.w, c.h));
+        c.inspect_actions = true;
+        let (x, y, rw, rh) = c.inspect_rect.unwrap();
+        let (mx0, my0, mw0, mh0) = deed_inspect_mortgage_btn(x, y, rw, rh);
+        assert_eq!(ig::hit(mx0 + mw0 / 2, my0 + mh0 / 2, &c), IHit::InspectMortgage);
+        let (cx0, cy0, cw0, ch0) = deed_inspect_close_btn(x, y, rw, rh);
+        assert_eq!(ig::hit(cx0 + cw0 / 2, cy0 + ch0 / 2, &c), IHit::InspectClose);
+        // board clicks (away from panel widgets) are still swallowed
         assert_eq!(ig::hit(10, 530, &c), IHit::None);
     }
 }

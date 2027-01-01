@@ -55,8 +55,17 @@ fn main() {
         ui::draw_deed_popup(&mut fb2, w, h, &g, 25);
         fb = fb2;
     }
-    if which == "all" || which == "trade" {
+    if which == "all" || which == "trade" || which == "tradescroll" {
+        if which == "tradescroll" {
+            // give player 0 more than TRADE_MAX_ROWS properties and scroll
+            // the give column down to verify the window + arrows
+            for &s in &[17usize, 21, 22, 25, 27, 28, 29, 31, 32, 33, 35, 37] {
+                g.owner[s] = Some(0);
+            }
+            g.owner[16] = Some(1); g.owner[18] = Some(1); g.owner[19] = Some(1);
+        }
         let (your, theirs) = (g.player_props(0), g.player_props(1));
+        let scroll = if which == "tradescroll" { 9 } else { 0 };
         ui::draw_trade_menu(&mut fb, w, h, &g, &ui::TradeView {
             your_props: &your, their_props: &theirs,
             give: &vec![1usize], get: &vec![16usize],
@@ -66,6 +75,7 @@ fn main() {
             your_name: &g.players[0].name, their_name: &g.players[1].name,
             your_color: g.players[0].color, their_color: g.players[1].color,
             await_resp: false, cur: g.language.cur(),
+            give_scroll: scroll, get_scroll: 0,
         }, ui::IHit::None, 0.0);
     }
     let hdr = format!("P6\n{} {}\n255\n", w, h);

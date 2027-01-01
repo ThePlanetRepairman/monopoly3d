@@ -538,7 +538,7 @@ mod rules_hit_tests {
             net_panel: false, np_host: false, np_started: false,
             np_active: false, np_humans: 0, rules_menu: true, auc: false,
             roll_pill: false, roll_text: String::new(),
-            deed_rects: Vec::new(), player_cards: Vec::new(), inspect_rect: None,
+            deed_rects: Vec::new(), player_cards: Vec::new(), inspect_rect: None, inspect_actions: false,
         };
         for i in 0..ig::RULES_ROWS {
             let (x, y, rw, rh) = ig::rules_row(i, w, h);
@@ -567,7 +567,7 @@ mod rules_hit_tests {
             net_panel: false, np_host: false, np_started: false,
             np_active: false, np_humans: 0, rules_menu: false, auc: false,
             roll_pill: true, roll_text: text.to_string(),
-            deed_rects: Vec::new(), player_cards: Vec::new(), inspect_rect: None,
+            deed_rects: Vec::new(), player_cards: Vec::new(), inspect_rect: None, inspect_actions: false,
         };
         // centre of the painted pill answers a roll
         assert_eq!(ig::hit(x + rw / 2, y + rh / 2, &c_on), IHit::Roll);
@@ -622,6 +622,7 @@ mod rules_hit_tests {
             deed_rects: layout.cards.iter().map(|r| (r.x, r.y, r.w, r.h, r.space)).collect(),
             player_cards: rects,
             inspect_rect: None,
+            inspect_actions: false,
         };
         for i in 0..2 {
             let (x, y, rw, rh) = c.player_cards[i];

@@ -147,7 +147,7 @@ pub enum Phase { Roll, Buy, Auction, GameOver, Debt }
 
 /// The unresolved payment that put a player into `Phase::Debt`: raise the
 /// money (mortgage, trade, sell buildings) or declare bankruptcy yourself.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Debt {
     /// seat that owes the money
     pub p: usize,
@@ -790,25 +790,30 @@ impl Game {
     /// before play continues.
     pub fn pay(&mut self, p: usize, to: Option<usize>, amount: u32, why: &str) -> bool {
         if amount == 0 { return false; }
-        // liquidate houses automatically if needed (highest first, half price)
+        // Short on cash: liquidate buildings automatically (highest stack
+        // first, half price) before a debt even opens. sell_house carries
+        // the rule checks (even-build, and the bank house supply when a
+        // hotel comes down - the old inline loop created houses out of
+        // thin air); a stack the bank cannot take back is skipped, not
+        // retried forever. Announce it: the sales used to appear in the
+        // log BEFORE the reason, reading as a glitch.
+        if self.players[p].cash < amount
+            && (0..40).any(|i| self.owner[i] == Some(p) && self.houses[i] > 0)
+        {
+            self.log(format!("{} IS SHORT ${} ({}) - SELLS BUILDINGS TO RAISE CASH",
+                self.players[p].name, amount - self.players[p].cash, why));
+        }
         while self.players[p].cash < amount {
-            let mut best: Option<(u8, usize)> = None;
-            for i in 0..40 {
-                if self.owner[i] == Some(p) && self.houses[i] > 0 {
-                    if best.map(|b| self.houses[i] > b.0).unwrap_or(true) {
-                        best = Some((self.houses[i], i));
-                    }
-                }
+            let mut order: Vec<(u8, usize)> = (0..40)
+                .filter(|&i| self.owner[i] == Some(p) && self.houses[i] > 0 && self.can_sell(p, i))
+                .map(|i| (self.houses[i], i))
+                .collect();
+            order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut sold = false;
+            for &(_, i) in &order {
+                if self.sell_house(p, i) { sold = true; break; }
             }
-            match best {
-                Some((h, i)) => {
-                    let val = BOARD[i].house_cost / 2;
-                    self.houses[i] = h - 1;
-                    self.players[p].cash += val;
-                    self.log(format!("{} SELLS {} TO THE BANK", self.players[p].name, BOARD[i].name));
-                }
-                None => break,
-            }
+            if !sold { break; }
         }
         if self.players[p].cash >= amount {
             // pay now; the Debt bookkeeping (phase, awaiting_end) happens
@@ -957,11 +962,19 @@ impl Game {
             match to { Some(o) => format!(" TO {}", self.players[o].name), None => String::new() }));
     }
 
-    /// The debt is settled (cash covers it): return play to Phase::Roll and
-    /// wrap up the interrupted turn.
+    /// The debt is settled (cash covers it): move the money to the creditor
+    /// (or the tax pot for bank debts), return play to Phase::Roll and wrap
+    /// up the interrupted turn.
     fn settle_debt(&mut self, p: usize) {
-        if self.debt.is_none() { return; }
-        self.debt = None;
+        let Some(d) = self.debt.take() else { return };
+        // Belt-and-braces: every caller gates on cash >= amount. If that
+        // ever breaks, keep the debt open rather than underflow - or, worse,
+        // silently forgive it (the old bug: settling never moved money).
+        if self.players[d.p].cash < d.amount {
+            self.debt = Some(d);
+            return;
+        }
+        self.pay_now(d.p, d.to, d.amount, &d.why);
         self.phase = Phase::Roll;
         // a deferred jail-fine move resumes now that the money is raised
         if let Some(dest) = self.jail_pending_move.take() {
@@ -978,7 +991,6 @@ impl Game {
         if self.auction.is_none() {
             self.awaiting_end = true;
         }
-        let _ = p;
     }
 
     /// Cash on hand + mortgage value of every unmortgaged property +
@@ -1582,6 +1594,9 @@ impl Game {
         if self.phase == Phase::Debt { return; }
         if self.players[p].in_jail && self.players[p].cash >= 50 {
             self.players[p].cash -= 50;
+            // fines feed the pot under the TaxPot house rule, like every
+            // other bank payment (the old direct deduction made it vanish)
+            if self.rules.free_parking == FreeParkingRule::TaxPot { self.pot += 50; }
             self.players[p].in_jail = false;
             self.players[p].jail_turns = 0;
             self.log(format!("{} PAYS $50 AND LEAVES JAIL", self.players[p].name));
@@ -1627,18 +1642,18 @@ impl Game {
                     return;
                 }
                 // sell one building per action (highest stack first, the
-                // even-build gate in can_sell keeps the rule honest)
-                let mut best: Option<(u8, usize)> = None;
-                for i in 0..40 {
-                    if self.owner[i] == Some(p) && self.houses[i] > 0 && self.can_sell(p, i) {
-                        if best.map(|b| self.houses[i] > b.0).unwrap_or(true) {
-                            best = Some((self.houses[i], i));
-                        }
-                    }
-                }
-                if let Some((_, i)) = best {
-                    self.sell_house(p, i);
-                    return;
+                // even-build gate in can_sell keeps the rule honest). A
+                // stack the bank cannot take back (hotel down with no house
+                // supply) is skipped instead of retried forever - the old
+                // code re-picked the same failing stack every tick and the
+                // game hung.
+                let mut order: Vec<(u8, usize)> = (0..40)
+                    .filter(|&i| self.owner[i] == Some(p) && self.houses[i] > 0 && self.can_sell(p, i))
+                    .map(|i| (self.houses[i], i))
+                    .collect();
+                order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                for &(_, i) in &order {
+                    if self.sell_house(p, i) { return; }
                 }
                 // mortgage everything unmortgaged (one per action so the
                 // player sees it happen step by step)
